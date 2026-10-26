@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+*.egg-info/
+dist/
+build/
+scratch/
+repos/*
+!repos/.gitkeep
+outputs/*
+!outputs/.gitkeep
+specs/*
+!specs/constitution.md
+!specs/.gitkeep

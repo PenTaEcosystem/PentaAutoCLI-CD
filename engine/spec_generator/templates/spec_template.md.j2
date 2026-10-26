@@ -1,0 +1,94 @@
+# Migration & Enhancement Spec: Module `{{ module_name }}` (Target Stack: {{ target_stack | default('python') | upper }})
+
+## 1. Domain Overview & Scope
+- **Module Name:** `{{ module_name }}`
+- **Source Files Analyzed:**
+{% for f in files %}
+  - `{{ f }}`
+{% endfor %}
+- **Dependencies:** {% if dependencies %}{{ dependencies | join(', ') }}{% else %}None (Independent Core Module){% endif %}
+- **Database Tables Engaged:** {% if tables %}{{ tables | join(', ') }}{% else %}None (Stateless logic){% endif %}
+- **Target Transformation Stack:** `{{ target_stack | default('python') }}`
+
+---
+
+## 2. Legacy Business Logic Extraction
+The legacy module encapsulates the following core functional routines:
+{% for fn in functions %}
+- **`{{ fn }}`**: Handles business routine for `{{ module_name }}`.
+{% endfor %}
+
+### Database Query Analysis & Lineage:
+{% if tables %}
+- **Involved Tables:** `{{ tables | join(', ') }}`
+- **Data Operations:** Queries read and mutate records based on primary identifiers and status conditions.
+{% else %}
+- Pure in-memory computation with zero database persistence.
+{% endif %}
+
+---
+
+## 3. Redundant / Dead Code Audit
+{% if dead_code %}
+The following routines were flagged by static AST analysis as obsolete, deprecated, or dead:
+{% for d in dead_code %}
+- ❌ **`{{ d }}`**: Flagged for complete removal during refactoring/migration.
+{% endfor %}
+{% else %}
+- ✅ No obsolete or unused legacy routines detected in static AST scan.
+{% endif %}
+
+---
+
+## 4. Modernization Target Architecture (Target: {{ target_stack | default('python') | upper }})
+{% if target_stack == 'laravel' %}
+Migrate legacy code to modern **Laravel 11+ REST API & Clean Service Layer**:
+1. **Eloquent Models:** Define models in `app/Models/{{ module_name.capitalize() }}.php` with type-casting, guarded attributes, and relations (`hasMany`, `belongsTo`).
+2. **Database Migrations:** Create schema in `database/migrations/xxxx_create_{{ module_name }}_tables.php` with foreign keys and indexes.
+3. **HTTP & Controllers:** Expose RESTful API endpoints in `app/Http/Controllers/Api/{{ module_name.capitalize() }}Controller.php` using FormRequests for payload validation.
+4. **Service Layer:** Encapsulate core business logic in `app/Services/{{ module_name.capitalize() }}Service.php`.
+5. **Testing:** Write automated feature tests in `tests/Feature/{{ module_name.capitalize() }}ApiTest.php` with Pest / PHPUnit.
+
+{% elif target_stack == 'typescript' %}
+Migrate legacy code to modern **TypeScript / React Native Clean Architecture**:
+1. **Domain Types:** Define strict immutable interfaces in `src/models/{{ module_name }}.ts`.
+2. **Services Layer:** Abstract asynchronous API and local persistence in `src/services/{{ module_name }}Service.ts`.
+3. **Custom Hooks:** Expose clean React reactive state in `src/hooks/use{{ module_name.capitalize() }}.ts`.
+4. **Testing:** Write unit and integration tests using Jest in `src/__tests__/{{ module_name }}.test.ts`.
+
+{% else %}
+Migrate legacy code to modern **Python Clean Architecture**:
+1. **Domain Layer:** Define immutable Pydantic v2 schemas (`SchemaDTO`, `RequestDTO`, `ResponseDTO`) in `models.py`.
+2. **Repository Layer:** Abstract database access into an explicit repository class (`{{ module_name.capitalize() }}Repository`) with parameterized SQL queries validated via SQLGlot in `repository.py`.
+3. **Service Layer:** Implement clean business use cases (`{{ module_name.capitalize() }}Service`) with dependency injection in `service.py`.
+4. **Testing:** High-coverage unit tests with in-memory SQLite and `pytest` in `tests/test_{{ module_name }}.py`.
+{% endif %}
+
+---
+
+## 5. TDD Acceptance Criteria & Verification Plan
+All changes must be governed by a strict Test-Driven Development workflow:
+- [x] **Functional Parity:** Business use cases match legacy behavior while omitting flagged dead routines.
+- [x] **Zero Injection Vectors:** All queries parameterized according to target stack best practices.
+- [x] **Automated Quality Gate:** 100% test pass rate on target test runner.
+
+---
+
+## 6. Custom Business Rules & Domain Fields (Quy Tắc Nghiệp Vụ Bổ Sung)
+<!-- Anh có thể thêm trường dữ liệu và quy tắc nghiệp vụ riêng tại đây. Hệ thống sẽ bảo toàn 100% khi chạy lại! -->
+### Domain Fields (Trường dữ liệu):
+- `id`: UUID / Primary Identifier
+- `name`: Tên định danh bản ghi (`string`, bắt buộc)
+- `status`: Trạng thái bản ghi (`active` | `inactive`)
+{% if tables %}
+- `reference_table`: Liên kết bảng `{{ tables[0] }}`
+{% endif %}
+
+### Business Rules (Quy tắc nghiệp vụ):
+- **RULE-01:** Kiểm tra tính hợp lệ của dữ liệu đầu vào (`name` không được rỗng, chuẩn hóa chuỗi).
+{% if functions %}
+- **RULE-02:** Bảo toàn và hiện đại hóa các hàm nghiệp vụ cốt lõi từ mã nguồn gốc: `{{ functions[:6] | join('`, `') }}`.
+{% else %}
+- **RULE-02:** Đảm bảo tách biệt hoàn toàn tầng Controller, Service và Persistence theo Clean Architecture.
+{% endif %}
+
