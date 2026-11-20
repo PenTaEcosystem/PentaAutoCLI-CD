@@ -15,3 +15,8 @@ uvicorn>=0.32.0
 mcp>=1.2.0,<2
 ruff>=0.8.0
 ast-grep-cli>=0.30.0
+# Runtime libs imported by generated Odoo output (Gate 2 pytest runs inside this image)
+lxml>=5.0
+pyOpenSSL>=24.0
+python-stdnum>=1.20
+requests>=2.32

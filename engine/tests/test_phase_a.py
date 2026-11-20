@@ -262,6 +262,11 @@ def test_bounded_context_gate_blocks_circular_dependency_before_stage4(tmp_path)
         assert states == {"alpha": "BLOCKED_CYCLE", "beta": "BLOCKED_CYCLE"}
         assert coder_log.read_text(encoding="utf-8").split() == ["leaf"]  # AI agent never spawned for cyclic modules
         assert (root / "specs" / project / "output" / f"{project}_clone" / "leaf" / "service.py").exists()
+        # --module narrows the run to one module but must not hide its cycle peers from the gate.
+        res = asyncio.run(runner.run(repo_source=str(tmp_path / "legacy"), project_name=project,
+                                     target_stack="python", target_module="alpha"))
+        assert {r["module"]: r["status"] for r in res["needs_review"]} == {"alpha": "BLOCKED_CYCLE"}
+        assert coder_log.read_text(encoding="utf-8").split() == ["leaf"]
     finally:
         for d in (root / "specs" / project, root / "repos" / project):
             if d.exists():

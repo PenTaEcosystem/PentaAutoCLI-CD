@@ -501,7 +501,8 @@ class AsyncPipelineRunner:
         await emit("agy", f"🤖 [SPAWN BLOCKS] Khởi tạo {len(modules)} khối CLI độc lập cho các module: {', '.join(m.upper() for m in modules)}")
 
         completed_cli_sessions = []
-        run_bc = bounded_context_summary(modules, module_deps)
+        # Whole-repo graph, not just this run's modules: a --module run must still see its cycle peers.
+        run_bc = graph_bc
 
         for idx, mod in enumerate(run_modules):
             orig_idx = modules.index(mod) if mod in modules else idx
@@ -773,7 +774,7 @@ class AsyncPipelineRunner:
             # module (seen with Haiku: juchu grew its own copy of zeikin's tax logic when zeikin failed).
             unmet = sorted(
                 d for d in module_deps.get(mod, set())
-                if d in modules and not (
+                if d in graph_mods and not (
                     (s := latest_session(project_spec_root, d) or {}).get("status") == "MERGED"
                     and s.get("spec_sha256") == brief_sha256(project_modules_dir, d)
                 )

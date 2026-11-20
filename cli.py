@@ -64,8 +64,11 @@ async def run_pipeline_cli(
     force_live_cli: bool = False,
     custom_instructions: str = "",
     max_modules: int = 15,
+    agents: list | None = None,
 ):
     runner = AsyncPipelineRunner(workspace_root=WORKSPACE_ROOT)
+    if agents:
+        runner.prefer_agents(agents)
     event_queue = asyncio.Queue()
 
     # Worker to print events live to console with terminal styling
@@ -308,6 +311,8 @@ def main():
     run_parser.add_argument("--max-modules", type=int, default=15, help="Modules to process in auto mode, largest first (0 = all)")
     run_parser.add_argument("--mock", action="store_true", help="Run fast mock simulation instead of live AI CLI")
     run_parser.add_argument("--instruction", "-i", default="", help="Custom architectural instruction for AI CLI")
+    run_parser.add_argument("--agent", "-a", action="append", choices=["claude", "agy"],
+                            help="Use only these AI CLIs, in order (repeatable, e.g. -a agy). Default: claude → agy")
 
     # Subcommand: inspect
     inspect_parser = subparsers.add_parser("inspect", help="Inspect discovered modules, bounded-context DAG status and AST graph")
@@ -360,6 +365,7 @@ def main():
                 max_modules=args.max_modules,
                 force_live_cli=not args.mock,
                 custom_instructions=args.instruction,
+                agents=args.agent,
             )
         )
     elif args.command == "inspect":
