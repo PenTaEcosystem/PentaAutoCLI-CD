@@ -14,14 +14,15 @@ Outputs:
 
 import ast
 import json
-import os
-import sys
 import time
 from pathlib import Path
-from typing import Dict, Any, List, Set
+from typing import Any
+
+# What ast.parse / ast.literal_eval raise on bad or hostile source (per the stdlib docs).
+_AST_ERRORS = (SyntaxError, ValueError, TypeError, MemoryError, RecursionError)
 
 
-def parse_manifest(manifest_path: Path) -> Dict[str, Any]:
+def parse_manifest(manifest_path: Path) -> dict[str, Any]:
     """Parse Odoo __manifest__.py safely using Python AST."""
     try:
         content = manifest_path.read_text(encoding="utf-8", errors="replace")
@@ -30,7 +31,7 @@ def parse_manifest(manifest_path: Path) -> Dict[str, Any]:
             parsed = ast.literal_eval(content)
             if isinstance(parsed, dict):
                 return parsed
-        except Exception:
+        except _AST_ERRORS:  # not a plain literal: fall back to walking the AST
             pass
 
         # If literal_eval fails (e.g. dynamic dict or comments), walk AST
@@ -42,11 +43,11 @@ def parse_manifest(manifest_path: Path) -> Dict[str, Any]:
                     if isinstance(k, ast.Constant):
                         try:
                             res[k.value] = ast.literal_eval(v)
-                        except Exception:
+                        except _AST_ERRORS:
                             if isinstance(v, ast.Constant):
                                 res[k.value] = v.value
                 return res
-    except Exception:
+    except (OSError, *_AST_ERRORS):  # unreadable or unparsable manifest: treat as empty
         pass
     return {}
 
@@ -60,23 +61,24 @@ class OdooFullAstScanner:
             if (self.repo_dir / "addons").exists()
             else (self.repo_dir / "odoo" / "addons")
         )
-        self.modules: Dict[str, Dict[str, Any]] = {}
-        self.models: Dict[str, Dict[str, Any]] = {}
-        self.tables: Dict[str, Dict[str, Any]] = {}
-        self.relationships: List[Dict[str, Any]] = []
+        self.modules: dict[str, dict[str, Any]] = {}
+        self.models: dict[str, dict[str, Any]] = {}
+        self.tables: dict[str, dict[str, Any]] = {}
+        self.relationships: list[dict[str, Any]] = []
         self.total_functions = 0
         self.total_classes = 0
 
-    def scan_all(self) -> Dict[str, Any]:
+    def scan_all(self, quiet: bool = False) -> dict[str, Any]:
         """Perform 100% full scan across all addons in Odoo."""
+        say = (lambda *a, **k: None) if quiet else print
         start_time = time.time()
-        print(f"🚀 [AST SCANNER] Bắt đầu quét tĩnh toàn bộ kho Odoo tại: {self.addons_dir}")
+        say(f"🚀 [AST SCANNER] Bắt đầu quét tĩnh toàn bộ kho Odoo tại: {self.addons_dir}")
 
         if not self.addons_dir.exists():
             raise FileNotFoundError(f"Không tìm thấy thư mục addons tại {self.addons_dir}")
 
         addon_dirs = sorted([p for p in self.addons_dir.iterdir() if p.is_dir() and not p.name.startswith(".")])
-        print(f"📦 [AST SCANNER] Phát hiện {len(addon_dirs)} addons trong repos/odoo/addons/.")
+        say(f"📦 [AST SCANNER] Phát hiện {len(addon_dirs)} addons trong repos/odoo/addons/.")
 
         # 1. Parse all manifests & build dependency graph
         for a_dir in addon_dirs:
@@ -101,7 +103,7 @@ class OdooFullAstScanner:
 
         # 2. Parse all Python files across all addons
         py_files = list(self.addons_dir.rglob("*.py"))
-        print(f"🐍 [AST SCANNER] Quét {len(py_files)} tệp mã nguồn Python qua Tree-sitter & Python AST...")
+        say(f"🐍 [AST SCANNER] Quét {len(py_files)} tệp mã nguồn Python qua Tree-sitter & Python AST...")
 
         for py_path in py_files:
             # Skip pure unit test fixtures to focus on domain logic
@@ -118,7 +120,7 @@ class OdooFullAstScanner:
             self._scan_python_file(py_path, mod_name)
 
         elapsed = time.time() - start_time
-        print(f"✔ [AST SCANNER] Quét xong {len(py_files)} tệp trong {elapsed:.2f} giây! (0% Token)")
+        say(f"✔ [AST SCANNER] Quét xong {len(py_files)} tệp trong {elapsed:.2f} giây! (0% Token)")
 
         # 3. Construct Tables & ERD relationships
         self._build_erd_tables_and_relationships()
@@ -145,16 +147,18 @@ class OdooFullAstScanner:
         }
 
         # Save to specs/odoo/graph.json
+        if quiet:
+            return graph_payload
         self.output_spec_dir.mkdir(parents=True, exist_ok=True)
         graph_file = self.output_spec_dir / "graph.json"
         graph_file.write_text(json.dumps(graph_payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"💾 [GRAPH] Đã lưu đồ thị toàn cục: {graph_file} ({graph_file.stat().st_size} bytes)")
+        say(f"💾 [GRAPH] Đã lưu đồ thị toàn cục: {graph_file} ({graph_file.stat().st_size} bytes)")
 
         # Generate SDD & ERD Report Markdown
         report_file = self.output_spec_dir / "GLOBAL_ODOO_ARCHITECTURE_ERD.md"
         report_md = self._generate_report_markdown(graph_payload)
         report_file.write_text(report_md, encoding="utf-8")
-        print(f"📄 [REPORT] Đã sinh báo cáo ERD & Kiến trúc tổng: {report_file}")
+        say(f"📄 [REPORT] Đã sinh báo cáo ERD & Kiến trúc tổng: {report_file}")
 
         return graph_payload
 
@@ -162,7 +166,7 @@ class OdooFullAstScanner:
         try:
             content = py_path.read_text(encoding="utf-8", errors="replace")
             tree = ast.parse(content)
-        except Exception:
+        except (OSError, *_AST_ERRORS):
             return
 
         for node in tree.body:
@@ -234,11 +238,16 @@ class OdooFullAstScanner:
                             "module": mod_name,
                             "fields": {},
                             "methods": set(),
-                            "inherits": inherit_model_name if inherit_model_name != target_model_id else ""
+                            "inherits": inherit_model_name if inherit_model_name != target_model_id else "",
+                            "files": [],
                         }
                     # Merge fields and methods
                     self.models[target_model_id]["fields"].update(fields_dict)
                     self.models[target_model_id]["methods"].update(methods_list)
+                    # Which source files declare or extend the model: lets the pipeline give each module its tables.
+                    rel_file = str(py_path.relative_to(self.repo_dir))
+                    if rel_file not in self.models[target_model_id]["files"]:
+                        self.models[target_model_id]["files"].append(rel_file)
                     if target_model_id not in self.modules[mod_name]["models"]:
                         self.modules[mod_name]["models"].append(target_model_id)
 
@@ -307,10 +316,11 @@ class OdooFullAstScanner:
                 "module": m_data["module"],
                 "model": model_id,
                 "fields_count": len(m_data["fields"]),
-                "methods_count": len(m_data["methods"])
+                "methods_count": len(m_data["methods"]),
+                "files": list(m_data.get("files", [])),
             }
 
-    def _generate_report_markdown(self, graph: Dict[str, Any]) -> str:
+    def _generate_report_markdown(self, graph: dict[str, Any]) -> str:
         s = graph["summary"]
         db = graph["database"]
         mods = graph["modules"]
@@ -374,7 +384,7 @@ erDiagram
         for t_name, t_meta in sorted_tables:
             md += f"| `{t_name}` | `{t_meta['model']}` | `{t_meta['module']}` | **{t_meta['fields_count']}** | **{t_meta['methods_count']}** |\n"
 
-        md += f"""
+        md += """
 ---
 
 ## 5. Chiến Lược Di Trú & Chuyển Đổi Clean Architecture (Laravel 11 / Node / Python)

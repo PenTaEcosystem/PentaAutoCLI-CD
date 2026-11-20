@@ -1,0 +1,16 @@
+services:
+  workbench:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: penta-autocli-workbench:linux
+    container_name: penta-autocli-workbench
+    ports:
+      - "8080:8080"
+    environment:
+      - PENTA_AGY_MODEL=${PENTA_AGY_MODEL:-gemini-4-hydrogen-high}
+      - PENTA_CLAUDE_MODEL=${PENTA_CLAUDE_MODEL:-haiku}
+    volumes:
+      - ./repos:/app/repos
+      - ./specs:/app/specs
+    restart: unless-stopped

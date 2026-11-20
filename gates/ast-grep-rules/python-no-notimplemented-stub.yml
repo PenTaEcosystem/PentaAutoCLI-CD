@@ -1,0 +1,11 @@
+id: python-no-notimplemented-stub
+language: Python
+severity: error
+message: "Production AI Gate: Remove NotImplementedError placeholder stub before CI/CD."
+rule:
+  any:
+    - pattern: raise NotImplementedError($$$)
+    - pattern: raise NotImplementedError
+ignores:
+  - "**/tests/**"
+  - "**/test_*.py"

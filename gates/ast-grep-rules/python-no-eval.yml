@@ -1,0 +1,8 @@
+id: python-no-eval-exec
+language: Python
+severity: error
+message: "Production AI Gate: Dynamic eval()/exec() is prohibited in generated Python code."
+rule:
+  any:
+    - pattern: eval($$$)
+    - pattern: exec($$$)

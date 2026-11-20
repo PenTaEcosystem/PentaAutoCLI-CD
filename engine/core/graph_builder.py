@@ -5,21 +5,30 @@ Identifies feature modules/clusters and dependency ordering.
 Supports both external DDL schema files and embedded DDL queries.
 """
 
-from pathlib import Path
-from typing import Any, Dict, List, Set, Optional
 import json
 import re
+from pathlib import Path
+from typing import Any
+
 import networkx as nx
+
 try:
-    from engine.core.tree_sitter_scanner import TreeSitterScanner
+    from engine.core.module_splitter import non_migration_reason, split_modules
+    from engine.core.odoo_full_scanner import OdooFullAstScanner
     from engine.core.sqlglot_scanner import SQLGlotScanner
+    from engine.core.tree_sitter_scanner import TreeSitterScanner
 except ImportError:
-    from core.tree_sitter_scanner import TreeSitterScanner
+    from core.module_splitter import non_migration_reason, split_modules
+    from core.odoo_full_scanner import OdooFullAstScanner
     from core.sqlglot_scanner import SQLGlotScanner
+    from core.tree_sitter_scanner import TreeSitterScanner
+
+# shortcut: hard cap keeps a 50k-file repo scan bounded; raise it (or stream modules) for bigger monoliths.
+MAX_SCAN_FILES = 20000
 
 
 class GraphBuilder:
-    def __init__(self, root_dir: Path, schema_file: Optional[Path] = None, target_module: Optional[str] = None):
+    def __init__(self, root_dir: Path, schema_file: Path | None = None, target_module: str | None = None):
         self.root_dir = root_dir
         self.schema_file = schema_file
         self.target_module = target_module.strip().lower() if target_module else None
@@ -40,7 +49,7 @@ class GraphBuilder:
         if parts[0] == "specs" and len(parts) > 1:
             clean = re.sub(r"^[0-9]+-[0-9]+-", "", parts[1]).replace("-", "_").lower()
             return clean or parts[1].replace("-", "_").lower()
-        # Support Odoo and monorepos: addons/<mod>/..., odoo/addons/<mod>/..., packages/<mod>/...
+        # Plugin/addon monorepos (ERP addons, packages, apps): addons/<mod>/..., odoo/addons/<mod>/..., packages/<mod>/...
         if parts[0] == "odoo" and len(parts) > 3 and parts[1] == "addons":
             return parts[2]
         if parts[0] in ["addons", "modules", "packages", "apps", "plugins"] and len(parts) > 2:
@@ -59,25 +68,18 @@ class GraphBuilder:
             return "config"
         return stem
 
-    def build(self) -> Dict[str, Any]:
+    def build(self) -> dict[str, Any]:
         """Perform full scan and build consolidated architecture graph."""
         self.graph.clear()
         
-        is_odoo = (self.root_dir / "addons").exists() or (self.root_dir / "odoo" / "addons").exists()
-        if is_odoo:
-            addons_dir = (self.root_dir / "addons") if (self.root_dir / "addons").exists() else (self.root_dir / "odoo" / "addons")
-            code_results = []
-            if self.target_module and (addons_dir / self.target_module).exists():
-                code_results = self.ts_scanner.scan_directory(addons_dir / self.target_module, max_files=500)
-            else:
-                core_odoo_mods = ["sale", "account", "crm", "stock", "purchase"]
-                for mod_name in core_odoo_mods:
-                    m_path = addons_dir / mod_name
-                    if m_path.exists():
-                        mod_res = self.ts_scanner.scan_directory(m_path, max_files=200)
-                        code_results.extend(mod_res)
-        else:
-            code_results = self.ts_scanner.scan_directory(self.root_dir)
+        # Same scan for every kind of legacy system (ERP addons, Java/COBOL/VB monoliths, PHP, JS...).
+        # A targeted re-run only scans that module's folder when it can be located.
+        module_dirs = [
+            self.root_dir / prefix / self.target_module
+            for prefix in ("addons", "odoo/addons", "modules", "packages", "apps", "plugins", "")
+        ] if self.target_module else []
+        target_dir = next((d for d in module_dirs if d.is_dir()), None)
+        code_results = self.ts_scanner.scan_directory(target_dir or self.root_dir, max_files=MAX_SCAN_FILES)
 
         # Support Spec-Driven repositories (e.g. salto-ai with specs/<feature>/... markdown specs)
         specs_dir = self.root_dir / "specs"
@@ -152,8 +154,8 @@ class GraphBuilder:
                                         {"name": "updated_at", "type": "TIMESTAMPTZ", "nullable": False}
                                     ]
                                 }
-                    except Exception:
-                        pass
+                    except OSError:  # unreadable migration file: skip it
+                        continue
 
         # Register extracted spec tables into schema_results if present
         for fi in code_results:
@@ -169,9 +171,32 @@ class GraphBuilder:
                         ]
                     }
 
-        modules: Dict[str, Dict[str, Any]] = {}
-        all_functions: Dict[str, Dict[str, Any]] = {}
-        file_to_module: Dict[str, str] = {}
+        # ORM frameworks declare tables in code, not SQL (Odoo: _name + fields.*). Without this every Odoo module
+        # looked like "pure computation" and the coding agent was told not to add a database.
+        file_tables: dict[str, set[str]] = {}
+        odoo_addons = next((d for d in (self.root_dir / "addons", self.root_dir / "odoo" / "addons") if d.is_dir()), None)
+        if odoo_addons and any(odoo_addons.glob("*/__manifest__.py")):
+            odoo = OdooFullAstScanner(self.root_dir, self.root_dir).scan_all(quiet=True)
+            for tbl, info in odoo["database"]["tables"].items():
+                schema_results["tables"].setdefault(tbl, info)
+                for f in info.get("files", []):
+                    file_tables.setdefault(f, set()).add(tbl)
+            schema_results.setdefault("relationships", []).extend(odoo["database"]["relationships"])
+
+        # Tests, frontend assets, demo/populate data and translations are not modules to migrate.
+        skipped_sources: dict[str, int] = {}
+        kept_results = []
+        for fi in code_results:
+            reason = non_migration_reason(str(Path(fi["path"]).relative_to(self.root_dir)))
+            if reason:
+                skipped_sources[reason] = skipped_sources.get(reason, 0) + 1
+            else:
+                kept_results.append(fi)
+        code_results = kept_results
+
+        modules: dict[str, dict[str, Any]] = {}
+        all_functions: dict[str, dict[str, Any]] = {}
+        file_to_module: dict[str, str] = {}
 
         # 1. Register database tables from schema_file in graph
         for table_name, t_info in schema_results.get("tables", {}).items():
@@ -185,13 +210,20 @@ class GraphBuilder:
                 col=rel.get("from_col"),
             )
 
+        # Migration-sized modules: known layouts first, then package tree / Louvain for anything too big.
+        real_files = [
+            str(Path(fi["path"]).relative_to(self.root_dir))
+            for fi in code_results if Path(fi["path"]).is_file()
+        ]
+        assignment, reference_deps = split_modules(self.root_dir, real_files, self._determine_module_name)
+
         # 2. Register files, functions and detect embedded DDL
         for file_info in code_results:
             file_path = Path(file_info["path"])
             rel_path = file_path.relative_to(self.root_dir)
             rel_str = str(rel_path)
 
-            module_name = self._determine_module_name(rel_path)
+            module_name = assignment.get(rel_str) or self._determine_module_name(rel_path)
             file_to_module[rel_str] = module_name
 
             if module_name not in modules:
@@ -204,6 +236,7 @@ class GraphBuilder:
                     "dependencies": set(),
                 }
             modules[module_name]["files"].append(rel_str)
+            modules[module_name]["tables_accessed"].update(file_tables.get(rel_str, ()))
 
             file_node = f"file:{rel_str}"
             self.graph.add_node(file_node, type="file", module=module_name)
@@ -246,8 +279,10 @@ class GraphBuilder:
 
             # Check imports for module dependencies
             for imp in file_info.get("imports", []):
-                for other_mod in modules.keys():
-                    if other_mod != src_mod and (f"/{other_mod}/" in imp or imp.endswith(f"/{other_mod}")):
+                for other_mod in modules:
+                    if other_mod != src_mod and (
+                        f"/{other_mod}/" in imp or imp.endswith(f"/{other_mod}") or f".{other_mod}." in f".{imp}."
+                    ):
                         modules[src_mod]["dependencies"].add(other_mod)
 
             for fn in file_info.get("functions", []):
@@ -261,22 +296,13 @@ class GraphBuilder:
                         if src_mod and tgt_mod and src_mod != tgt_mod:
                             modules[src_mod]["dependencies"].add(tgt_mod)
 
-        # 4. Serialize for JSON (if giant codebase with >16 modules, prioritize top 15 core business modules)
+        for src_mod, dst_mods in reference_deps.items():
+            if src_mod in modules:
+                modules[src_mod]["dependencies"].update(d for d in dst_mods if d in modules)
+
+        # 4. Serialize every module: choosing which ones to migrate is the pipeline's job, and it reports
+        # what it skips (a silent cap here used to drop 25 of 40 modules without a word).
         candidate_modules = dict(modules)
-        if len(candidate_modules) > 16:
-            # Prioritize real domain business modules by filtering out tests and regional localizations
-            business_mods = {
-                k: v for k, v in candidate_modules.items()
-                if not k.startswith("test_") and not k.startswith("l10n_") and k not in ["test", "lint"]
-            }
-            target_pool = business_mods if len(business_mods) >= 5 else candidate_modules
-            # Sort by total files & functions descending
-            sorted_mods = sorted(
-                target_pool.items(),
-                key=lambda item: len(item[1].get("files", [])) + len(item[1].get("functions", [])),
-                reverse=True
-            )
-            candidate_modules = dict(sorted_mods[:15])
 
         serializable_modules = {}
         for mod, data in candidate_modules.items():
@@ -284,11 +310,11 @@ class GraphBuilder:
             dedup_dead = list(dict.fromkeys(data["dead_code_candidates"]))
             serializable_modules[mod] = {
                 "name": data["name"],
-                "files": sorted(list(dict.fromkeys(data["files"]))),
+                "files": sorted(dict.fromkeys(data["files"])),
                 "functions": dedup_fns,
-                "tables_accessed": sorted(list(data["tables_accessed"])),
+                "tables_accessed": sorted(data["tables_accessed"]),
                 "dead_code_candidates": dedup_dead,
-                "dependencies": sorted(list(data["dependencies"])),
+                "dependencies": sorted(data["dependencies"]),
             }
 
         total_fns = sum(len(m["functions"]) for m in serializable_modules.values())
@@ -300,6 +326,7 @@ class GraphBuilder:
                 "total_tables": len(schema_results.get("tables", {})),
             },
             "modules": serializable_modules,
+            "skipped_sources": skipped_sources,
             "database": schema_results,
             "nodes": [
                 {"id": n, **self.graph.nodes[n]}
@@ -314,7 +341,7 @@ class GraphBuilder:
         self._last_built = graph_export
         return graph_export
 
-    def save_graph(self, output_path: Path, data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def save_graph(self, output_path: Path, data: dict[str, Any] | None = None) -> dict[str, Any]:
         if data is None:
             data = getattr(self, "_last_built", None) or self.build()
         output_path.parent.mkdir(parents=True, exist_ok=True)

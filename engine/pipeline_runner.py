@@ -1,13 +1,14 @@
 """
-Pipeline Runner: Async orchestrator with real-time SSE event streaming and Multi-CLI block tracking.
+Pipeline Runner: Human-in-the-Loop Spec-Driven Module Modernization Orchestrator.
 Consolidated directory structure:
 - repos/<project>/                 (Source repositories)
 - specs/constitution.md            (Global SDD Constitution)
-- specs/<project>/graph.json       (AST & SQLGlot dependency graph)
+- specs/<project>/graph.json       (AST & SQLGlot dependency graph + Bounded-Context DAG analysis)
 - specs/<project>/slices/          (Repomix XML context slices)
-- specs/<project>/modules/         (Module-level SDD specifications)
+- specs/<project>/modules/         (Module-level SDD specifications & chunk checkpoints)
 - specs/<project>/cli_sessions/    (Per-CLI reasoning, steps, command & generated files)
-- outputs/<project>_clone/         (Clean Architecture target codebase)
+- specs/<project>/output/<project>_<stack>/  (generated codebase, one git repo per target language;
+                                              deleting specs/<project>/ removes the whole project)
 """
 
 import asyncio
@@ -15,29 +16,80 @@ import json
 import os
 import re
 import shutil
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Any
 
 from engine.core.graph_builder import GraphBuilder
+from engine.core.module_splitter import bounded_context_summary, build_order
+from engine.hooks.acceptance import ACCEPTANCE_STACKS, run_suite, write_suite
+from engine.hooks.pre_ci_gate import GateStatus, PreCIGateRunner
+from engine.pipeline.module_builder import GATE_STACKS, build_module, force_rmtree, git
 from engine.slicer.repomix_slicer import RepomixSlicer
-from engine.spec_generator.generator import SpecGenerator
-from engine.hooks.hook_runner import HookRunner
+from engine.spec_generator.board import latest_session, running_path
+from engine.spec_generator.rule_extractor import (
+    RULES_SCHEMA,
+    extract_rules,
+    verify_source,
+)
+from engine.spec_generator.spec_store import (
+    APPROVED,
+    acceptance_cases,
+    brief_sha256,
+    build_facts,
+    load_spec,
+    refresh_spec,
+    review_state,
+    save_spec,
+    spec_json_path,
+    write_brief,
+)
+
+# agy model (`agy models` lists them); override with PENTA_AGY_MODEL, e.g. gemini-4-hydrogen-high.
+AGENT_MODEL = os.environ.get("PENTA_AGY_MODEL", "gemini-4-hydrogen-high")  # answered the real extraction prompt in 82 s
+# Haiku while the pipeline is being validated (cheap, fast); set PENTA_CLAUDE_MODEL=sonnet or opus for real migrations.
+CLAUDE_MODEL = os.environ.get("PENTA_CLAUDE_MODEL", "haiku")
+
+
+def find_claude_cmd() -> list[str] | None:
+    """Claude Code CLI command, or None when it is not installed.
+
+    A Windows npm `claude.cmd` shim runs through cmd.exe, which cuts multi-line prompts at the first
+    newline, so for npm installs run the package's cli.js with node directly.
+    """
+    native = [Path.home() / ".local" / "bin" / "claude.exe", Path.home() / ".local" / "bin" / "claude"]
+    exe = shutil.which("claude.exe") or next((str(p) for p in native if p.is_file()), None)
+    if exe:
+        return [exe]
+    found = shutil.which("claude")
+    if found and not found.lower().endswith((".cmd", ".bat")):
+        return [found]
+    cli_js = Path(os.environ.get("APPDATA", "")) / "npm" / "node_modules" / "@anthropic-ai" / "claude-code" / "cli.js"
+    node = shutil.which("node")
+    if node and cli_js.is_file():
+        return [node, str(cli_js)]
+    return None
 
 
 def find_agy_cli() -> str:
-    """Find agy CLI binary for Google Pro subscription."""
+    """Find agy CLI binary for Google Pro subscription across Windows, macOS, and Linux."""
+    which_agy = shutil.which("agy")
+    if which_agy:
+        return which_agy
     candidates = [
+        Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.EXE",
+        Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe",
         Path.home() / ".local" / "bin" / "agy",
         Path("/opt/homebrew/bin/agy"),
         Path("/usr/local/bin/agy"),
     ]
     for p in candidates:
-        if p.exists() and os.access(p, os.X_OK):
+        if p.exists() and (os.name == "nt" or os.access(p, os.X_OK)):
             return str(p)
-    return shutil.which("agy") or "agy"
+    return "agy"
 
 
-def parse_spec_metadata(spec_text: str, mod_info: Dict[str, Any] = None) -> Dict[str, Any]:
+def parse_spec_metadata(spec_text: str, mod_info: dict[str, Any] | None = None) -> dict[str, Any]:
     """Parse domain fields, business rules, and functions from a Spec Markdown file."""
     mod_info = mod_info or {}
     domain_fields = []
@@ -50,11 +102,11 @@ def parse_spec_metadata(spec_text: str, mod_info: Dict[str, Any] = None) -> Dict
             f = line_s.split("`")[1]
             if f and f not in domain_fields:
                 domain_fields.append(f)
-        elif line_s.startswith("- **RULE-") or line_s.startswith("- RULE-") or line_s.startswith("1. **RULE-"):
+        elif line_s.startswith(("- **RULE-", "- RULE-", "1. **RULE-")):
             clean_rule = re.sub(r"^[-0-9\.\s\*]+", "", line_s).strip("* ")
             if clean_rule:
                 business_rules.append(clean_rule)
-        elif line_s.startswith("- Hàm `") or line_s.startswith("- Function `") or ("Hàm `" in line_s):
+        elif line_s.startswith(("- Hàm `", "- Function `")) or "Hàm `" in line_s:
             m = re.search(r"`([a-zA-Z0-9_]+)\(\)`", line_s)
             if m and m.group(1) not in custom_functions:
                 custom_functions.append(m.group(1))
@@ -84,6 +136,22 @@ class AsyncPipelineRunner:
         self.specs_dir = self.workspace / "specs"
         self.outputs_dir = self.workspace / "outputs"
         self.agy_cli = find_agy_cli()
+        # Coding agents in priority order: Claude Code first, agy (Google Pro) as fallback.
+        # Each entry is the command before "-p <prompt>"; tests swap this list for a fake agent.
+        # Claude only gets acceptEdits (file writes); the Pre-CI gate runs the tests, not the agent.
+        claude = find_claude_cmd()
+        self.agents: list[tuple[str, list[str]]] = [
+            *([("claude", [*claude, "--permission-mode", "acceptEdits", "--model", CLAUDE_MODEL])] if claude else []),
+            # accept-edits: file writes only (verified with agy 1.5.13); the gate runs the tests, not the agent.
+            ("agy", [self.agy_cli, "--mode", "accept-edits", "--model", AGENT_MODEL]),
+        ]
+        # Stage 3 rule extraction: read-only answer, no tools at all; prompt goes through stdin for Claude.
+        self.rule_extractors = [
+            *([("claude", [*claude, "-p", "--tools", "", "--output-format", "json",
+                           "--json-schema", json.dumps(RULES_SCHEMA), "--model", CLAUDE_MODEL], True)] if claude else []),
+            # plan = read-only; --output-format json wraps clean response text; print-timeout guards runaway turns.
+            ("agy", [self.agy_cli, "--mode", "plan", "--print-timeout", "300s", "--output-format", "json", "--model", AGENT_MODEL, "-p"], False),
+        ]
 
         # Ensure only the 3 clean data directories exist
         for d in [self.repos_dir, self.specs_dir, self.outputs_dir]:
@@ -92,19 +160,20 @@ class AsyncPipelineRunner:
     async def run(
         self,
         repo_source: str,
-        project_name: Optional[str] = None,
-        event_queue: Optional[asyncio.Queue] = None,
+        project_name: str | None = None,
+        event_queue: asyncio.Queue | None = None,
         use_cached_cli_if_available: bool = False,
         target_stack: str = "laravel",
         custom_instructions: str = "",
-        target_module: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        target_module: str | None = None,
+        max_modules: int = 15,
+    ) -> dict[str, Any]:
         """
         Execute end-to-end pipeline with real-time SSE event publishing and Multi-CLI session tracking.
         Supports dynamic Target Stacks: 'laravel', 'python', 'typescript', 'refactor'.
         Supports Incremental / Modular updates via target_module (chỉ chạy lại module cần sửa).
         """
-        async def emit(channel: str, text: str, data: Optional[Dict[str, Any]] = None):
+        async def emit(channel: str, text: str, data: dict[str, Any] | None = None):
             if event_queue:
                 payload = {
                     "channel": channel,
@@ -168,7 +237,7 @@ class AsyncPipelineRunner:
             stack_label = "Python Clean Architecture"
 
         target_repo_dir = (self.repos_dir / base_project).resolve()
-        output_clone_dir = (self.outputs_dir / clone_folder_name).resolve()
+        output_clone_dir, out_rel = await self.project_output(base_project, clone_folder_name)
 
         # Consolidated project specs folder
         project_spec_root = self.specs_dir / base_project
@@ -181,13 +250,13 @@ class AsyncPipelineRunner:
         # -------------------------------------------------------------
         # STAGE 0: REPO INGESTION (BỎ REPO VÀO)
         # -------------------------------------------------------------
-        await emit("system", f"🚀 Khởi động pipeline cho dự án: {base_project} -> outputs/{clone_folder_name}/")
+        await emit("system", f"🚀 Khởi động pipeline cho dự án: {base_project} -> {out_rel}/")
         await emit("stage", f"Bắt đầu Stage 0: Tiếp nhận repo nguồn '{base_project}'", {
             "stage_index": 0,
             "status": "active",
             "percent": 5,
             "project": base_project,
-            "output_clone": f"outputs/{clone_folder_name}/",
+            "output_clone": f"{out_rel}/",
             "title": f"BỎ REPO VÀO: {base_project}"
         })
 
@@ -224,7 +293,7 @@ class AsyncPipelineRunner:
                 await emit("scanner", f"✔ Sử dụng repository có sẵn: repos/{base_project}/")
             elif (self.repos_dir / "pentamarket").exists():
                 target_repo_dir = (self.repos_dir / "pentamarket").resolve()
-                await emit("scanner", f"✔ Sử dụng repository mặc định: repos/pentamarket/")
+                await emit("scanner", "✔ Sử dụng repository mặc định: repos/pentamarket/")
             else:
                 raise RuntimeError(f"Không tìm thấy đường dẫn repo: {clean_source}")
 
@@ -235,7 +304,7 @@ class AsyncPipelineRunner:
             "status": "completed",
             "percent": 15,
             "project": base_project,
-            "output_clone": f"outputs/{clone_folder_name}/",
+            "output_clone": f"{out_rel}/",
             "file_count": file_count,
             "title": f"BỎ REPO VÀO: {base_project} ({file_count} files) ✔"
         })
@@ -253,13 +322,25 @@ class AsyncPipelineRunner:
         graph_file = project_spec_root / "graph.json"
         builder.save_graph(graph_file)
 
-        func_count = graph.get("summary", {}).get("total_functions", 0) or sum(len(m.get("functions", [])) for m in graph.get("modules", {}).values()) or 26
+        func_count = graph.get("summary", {}).get("total_functions", 0) or sum(len(m.get("functions", [])) for m in graph.get("modules", {}).values())
         ddl_tables = list(graph.get("database", {}).get("tables", {}).keys())
-        if not ddl_tables:
-            ddl_tables = ["stalls", "messages", "settings", "peers"]
+        if not graph.get("modules"):
+            raise RuntimeError(
+                f"Không nhận diện được module nào trong repos/{base_project}/ "
+                "(không có file nguồn được hỗ trợ). Kiểm tra đường dẫn repo hoặc ngôn ngữ nguồn."
+            )
+
+        graph_mods = sorted(graph.get("modules", {}).keys())
+        graph_deps = {m: set(graph["modules"][m].get("dependencies", [])) & set(graph_mods) for m in graph_mods}
+        graph_bc = bounded_context_summary(graph_mods, graph_deps)
 
         await emit("scanner", f"✔ [Tree-sitter] Đã bóc tách {func_count} hàm và cấu trúc phụ thuộc.")
         await emit("scanner", f"✔ [SQLGlot] Chuẩn hóa DDL: {len(ddl_tables)} bảng ({', '.join(ddl_tables)}).")
+        if graph_bc["dag_clean"]:
+            await emit("scanner", f"✔ [Bounded-Context DAG] Tất cả {len(graph_mods)} module đều sạch vòng phụ thuộc.")
+        else:
+            groups_txt = "; ".join(" ↔ ".join(g) for g in graph_bc["cycle_groups"])
+            await emit("system", f"⚠ [Bounded-Context DAG] Phát hiện {len(graph_bc['cycle_groups'])} cụm phụ thuộc vòng ({groups_txt}). Các module này chỉ xuất Spec và sẽ bị chặn trước Stage 4 cho tới khi tách interface hoặc gộp cụm.")
         await emit("scanner", f"✔ Lưu đồ thị tại: specs/{base_project}/graph.json")
 
         await emit("stage", f"Hoàn thành Stage 1: 0% Token, {func_count} hàm & {len(ddl_tables)} bảng DDL.", {
@@ -269,6 +350,8 @@ class AsyncPipelineRunner:
             "func_count": func_count,
             "table_count": len(ddl_tables),
             "tables": ddl_tables,
+            "dag_clean": graph_bc["dag_clean"],
+            "cycle_groups": graph_bc["cycle_groups"],
             "title": "Tree-sitter AST & SQLGlot ✔"
         })
 
@@ -280,10 +363,15 @@ class AsyncPipelineRunner:
         })
 
         slicer = RepomixSlicer(root_dir=target_repo_dir, output_dir=project_slices_dir)
-        slice_files = slicer.slice_from_graph(graph_file)
+        # A targeted re-run slices just that module, even if it is not among the largest ones.
+        slice_files = slicer.slice_from_graph(
+            graph_file, target_modules=[target_module] if target_module else None, max_modules=max_modules
+        )
 
         for s in slice_files:
             await emit("scanner", f"✂ [Repomix] Đóng gói ngữ cảnh: specs/{base_project}/slices/{s.name} ({s.stat().st_size} bytes)")
+        if slicer.skipped_modules:
+            await emit("system", f"⚠ Repo có {len(slice_files) + len(slicer.skipped_modules)} module; chế độ tự động xử lý {len(slice_files)} module lớn nhất. Bỏ qua (chạy riêng bằng Module Đích): {', '.join(slicer.skipped_modules[:30])}")
 
         await emit("stage", f"Hoàn thành Stage 2: Đã tách {len(slice_files)} gói slice_*.xml vào specs/{base_project}/slices/.", {
             "stage_index": 2,
@@ -300,34 +388,87 @@ class AsyncPipelineRunner:
             "stage_index": 3, "status": "active", "percent": 58
         })
 
-        templates_dir = self.workspace / "engine" / "spec_generator" / "templates"
-        spec_gen = SpecGenerator(templates_dir=templates_dir, specs_dir=project_modules_dir, engine="jinja2")
-        generated_specs = []
-        modules_data = graph.get("modules", {})
-        for sf in slice_files:
-            mod = sf.stem.replace("slice_", "")
-            mod_info = modules_data.get(mod, {"functions": [], "classes": []})
-            sp = spec_gen.generate(module_name=mod, mod_info=mod_info, slice_xml_path=sf, target_stack=target_stack)
-            if sp and Path(sp).exists():
-                generated_specs.append(Path(sp))
-
-        constitution_file = self.specs_dir / "constitution.md"
-        await emit("speckit", f"📜 [Spec Kit] Hiến pháp: specs/{constitution_file.name}")
-        for sp in generated_specs:
-            await emit("speckit", f"📄 [Spec Kit] Đặc tả Module: specs/{base_project}/modules/{sp.name} ({sp.stat().st_size} bytes)")
-
-        modules = [p.stem.replace("spec_", "") for p in generated_specs if p.stem.startswith("spec_") and p.stem != "spec_config"]
+        # Spec = facts from the scan (0 token) + AI-proposed rules that cite file:line (checked against the
+        # real files) + whatever engineers edit. Stage 3 never overwrites engineer-owned fields.
+        modules = [sf.stem.replace("slice_", "") for sf in slice_files]
         if not modules:
-            modules = ["app", "database", "utils", "screens", "services"]
+            raise RuntimeError("Stage 3: không có module nào để lập spec.")
+        module_deps = {m: set(graph.get("modules", {}).get(m, {}).get("dependencies", [])) for m in modules}
+        # Dependencies first, so a caller's extraction can see the specs of the modules it uses.
+        for mod in build_order(modules, module_deps):
+            facts = build_facts(graph, mod)
+            spec = refresh_spec(project_modules_dir, mod, facts, target_stack)
+            if not spec.get("rules_extracted"):
+                await emit("speckit", f"🔎 [Spec] AI đang trích luật nghiệp vụ cho {mod} (kèm file:dòng)...")
+                found = await extract_rules(
+                    mod, target_repo_dir, facts["files"], self.rule_extractors, cwd=project_spec_root,
+                    dependency_context=self._dependency_context(mod, module_deps, project_modules_dir),
+                    checkpoint_path=project_modules_dir / f".extract_ckpt_{mod}.json",
+                )
+                if "error" in found:
+                    spec["extraction_error"] = found["error"]
+                    await emit("system", f"⚠ [Spec] Không trích được luật cho {mod}: {found['error'][:300]}. Kỹ sư cần tự bổ sung.")
+                else:
+                    spec.update(interface=found["interface"], rules=found["rules"], questions=found["questions"],
+                                rules_extracted=True, extracted_by=found["extracted_by"], extraction_chunks=found["chunks"])
+                    spec.pop("extraction_error", None)
+                    unverified = sum(1 for r in found["rules"] if not r["source_verified"])
+                    await emit("speckit", f"📄 [Spec] {mod}: {len(found['rules'])} luật ({unverified} trích dẫn không khớp nguồn), {len(found['questions'])} câu hỏi mở")
+            # Re-check every citation each run: engineers edit them, and the legacy repo can change.
+            for rule in spec.get("rules", []):
+                rule["source_verified"] = verify_source(rule.get("source", ""), target_repo_dir, facts["files"])
+            backup = write_brief(project_modules_dir, mod, spec)
+            save_spec(spec_json_path(project_modules_dir, mod), spec)
+            if backup:
+                await emit("system", f"⚠ [Spec] spec_{mod}.md đã bị sửa tay: bản sửa được lưu ở {backup.name}. File .md luôn sinh từ {mod}.spec.json, hãy chuyển phần sửa vào JSON (hoặc cli.py answer).")
 
-        await emit("stage", f"Hoàn thành Stage 3: Sẵn sàng {len(generated_specs)} bản SPEC trong specs/{base_project}/modules/.", {
+        review = {m: review_state(project_modules_dir, m) for m in modules}
+        approved_modules = [m for m in modules if review[m] == APPROVED]
+        waiting_review = [
+            {
+                "module": m,
+                "state": review[m],
+                "spec": f"specs/{base_project}/modules/{m}.spec.json",
+                "brief": f"specs/{base_project}/modules/spec_{m}.md",
+            }
+            for m in modules if review[m] != APPROVED
+        ]
+        await emit("stage", f"Hoàn thành Stage 3: {len(modules)} spec, {len(approved_modules)} đã được duyệt.", {
             "stage_index": 3,
             "status": "completed",
             "percent": 65,
-            "spec_count": len(generated_specs),
+            "spec_count": len(modules),
             "modules": modules,
-            "title": f"GitHub Spec Kit ({len(generated_specs)} SPECs) ✔"
+            "review": review,
+            "title": f"Spec ({len(approved_modules)}/{len(modules)} đã duyệt)"
         })
+
+        target_mod_clean = target_module.strip().lower() if target_module else None
+        if target_mod_clean and target_mod_clean in modules:
+            run_modules = [target_mod_clean] if target_mod_clean in approved_modules else []
+        else:
+            run_modules = approved_modules
+        # Dependencies first, so a module's worktree (branched from main) already contains what it uses.
+        run_modules = [m for m in build_order(modules, module_deps) if m in run_modules]
+
+        if waiting_review:
+            await emit("system", f"📝 [CỔNG DUYỆT] {len(waiting_review)} module chờ kỹ sư duyệt spec: {', '.join(w['module'] for w in waiting_review)}. Duyệt: python cli.py approve --project {base_project} --module <tên> (hoặc --all)")
+        if not run_modules:
+            await emit("stage", "Dừng trước Stage 4: chờ kỹ sư duyệt spec (WAITING_REVIEW).", {
+                "stage_index": 3,
+                "status": "waiting_review",
+                "percent": 65,
+                "waiting_review": waiting_review,
+                "title": "Chờ duyệt spec ✋"
+            })
+            return {
+                "project_name": base_project,
+                "target_stack": target_stack,
+                "output_dir": str(output_clone_dir),
+                "modules": modules,
+                "status": "waiting_review",
+                "waiting_review": waiting_review,
+            }
 
         # -------------------------------------------------------------
         # STAGE 4: MULTI-CLI AI AGENT BLOCKS (AGY GOOGLE PRO)
@@ -343,7 +484,7 @@ class AsyncPipelineRunner:
                 "step_label": "Chờ kích hoạt..."
             })
 
-        await emit("stage", f"Bắt đầu Stage 4: Khởi tạo {len(modules)} Khối CLI AI (agy Google Pro)", {
+        await emit("stage", f"Bắt đầu Stage 4: Khởi tạo {len(modules)} Khối CLI AI (Claude → agy dự phòng)", {
             "stage_index": 4,
             "status": "active",
             "percent": 70,
@@ -351,21 +492,16 @@ class AsyncPipelineRunner:
             "cli_blocks": cli_blocks_init
         })
 
+        # No root __init__.py: pytest would treat a worktree named after the module as that package
+        # and import every test as <module>.<module>.tests (seen with Claude Haiku output).
         output_clone_dir.mkdir(parents=True, exist_ok=True)
-        (output_clone_dir / "__init__.py").write_text("", encoding="utf-8")
 
-        await emit("agy", f"⚡ [MULTI-CLI ORCHESTRATOR] Binary: {self.agy_cli}")
-        await emit("agy", f"🛡️ [ZERO-PROMPT GUARANTEE] Cờ: --dangerously-skip-permissions (100% không hỏi quyền)")
+        await emit("agy", f"⚡ [MULTI-CLI ORCHESTRATOR] Agents (ưu tiên → dự phòng): {' → '.join(name for name, _ in self.agents)}")
+        await emit("agy", "🛡️ [QUYỀN] Claude: --permission-mode acceptEdits · agy: --mode accept-edits (chỉ ghi file)")
         await emit("agy", f"🤖 [SPAWN BLOCKS] Khởi tạo {len(modules)} khối CLI độc lập cho các module: {', '.join(m.upper() for m in modules)}")
 
         completed_cli_sessions = []
-
-        target_mod_clean = target_module.strip().lower() if target_module else None
-        if target_mod_clean and target_mod_clean in modules:
-            run_modules = [target_mod_clean]
-            await emit("system", f"🎯 [CẬP NHẬT GIA TĂNG / INCREMENTAL]: Chỉ cập nhật riêng module '{target_mod_clean.upper()}', các modules khác giữ nguyên 100%!")
-        else:
-            run_modules = modules
+        run_bc = bounded_context_summary(modules, module_deps)
 
         for idx, mod in enumerate(run_modules):
             orig_idx = modules.index(mod) if mod in modules else idx
@@ -382,13 +518,13 @@ class AsyncPipelineRunner:
                 cmd_str = (
                     f'{self.agy_cli} -p "Hãy suy luận và phân tích kiến trúc để chuyển đổi module \'{mod}\' '
                     f'sang Laravel 11 REST API: Controller, Eloquent Model, Service Layer, Migrations, và Feature Tests..." '
-                    f'--dangerously-skip-permissions --model gemini-3.8-flash-high'
+                    f'--mode accept-edits --model {AGENT_MODEL}'
                 )
                 steps_state = [
                     {
                         "step": 1,
                         "title": "Kích hoạt Phiên CLI Headless (Laravel 11 Mode)",
-                        "detail": f"Khởi chạy tiến trình độc lập {cli_id} với cờ --dangerously-skip-permissions",
+                        "detail": f"Khởi chạy tiến trình độc lập {cli_id} với cờ --mode accept-edits",
                         "status": "active"
                     },
                     {
@@ -414,13 +550,13 @@ class AsyncPipelineRunner:
                 cmd_str = (
                     f'{self.agy_cli} -p "Hãy suy luận và phân tích kiến trúc để tái cấu trúc module \'{mod}\' '
                     f'sang TypeScript / React Native Clean Architecture..." '
-                    f'--dangerously-skip-permissions --model gemini-3.8-flash-high'
+                    f'--mode accept-edits --model {AGENT_MODEL}'
                 )
                 steps_state = [
                     {
                         "step": 1,
                         "title": "Kích hoạt Phiên CLI Headless (TypeScript Mode)",
-                        "detail": f"Khởi chạy tiến trình độc lập {cli_id} với cờ --dangerously-skip-permissions",
+                        "detail": f"Khởi chạy tiến trình độc lập {cli_id} với cờ --mode accept-edits",
                         "status": "active"
                     },
                     {
@@ -446,13 +582,13 @@ class AsyncPipelineRunner:
                 cmd_str = (
                     f'{self.agy_cli} -p "Hãy suy luận và phân tích kiến trúc để chuyển đổi module \'{mod}\' '
                     f'sang Rust (Axum + Tokio + Serde): Models, Repository, Service Layer, Handlers, và Integration Tests..." '
-                    f'--dangerously-skip-permissions --model gemini-3.8-flash-high'
+                    f'--mode accept-edits --model {AGENT_MODEL}'
                 )
                 steps_state = [
                     {
                         "step": 1,
                         "title": "Kích hoạt Phiên CLI Headless (Rust Axum Mode)",
-                        "detail": f"Khởi chạy tiến trình độc lập {cli_id} với cờ --dangerously-skip-permissions",
+                        "detail": f"Khởi chạy tiến trình độc lập {cli_id} với cờ --mode accept-edits",
                         "status": "active"
                     },
                     {
@@ -478,13 +614,13 @@ class AsyncPipelineRunner:
                 cmd_str = (
                     f'{self.agy_cli} -p "Hãy suy luận và phân tích kiến trúc để chuyển đổi module \'{mod}\' '
                     f'sang Golang (Gin + GORM): Entity, Repository, Service Layer, Handlers, và Unit Tests..." '
-                    f'--dangerously-skip-permissions --model gemini-3.8-flash-high'
+                    f'--mode accept-edits --model {AGENT_MODEL}'
                 )
                 steps_state = [
                     {
                         "step": 1,
                         "title": "Kích hoạt Phiên CLI Headless (Golang Gin Mode)",
-                        "detail": f"Khởi chạy tiến trình độc lập {cli_id} với cờ --dangerously-skip-permissions",
+                        "detail": f"Khởi chạy tiến trình độc lập {cli_id} với cờ --mode accept-edits",
                         "status": "active"
                     },
                     {
@@ -510,7 +646,7 @@ class AsyncPipelineRunner:
                 cmd_str = (
                     f'{self.agy_cli} -p "Hãy suy luận và phân tích kiến trúc để di chuyển module \'{mod}\' '
                     f'vào Clean Architecture {clone_folder_name}/{mod}..." '
-                    f'--dangerously-skip-permissions --model gemini-3.8-flash-high'
+                    f'--mode accept-edits --model {AGENT_MODEL}'
                 )
                 step4_detail = f"Tạo mã nguồn {stack_label} (Clean Architecture & Tests)"
                 if target_stack == "laravel":
@@ -530,7 +666,7 @@ class AsyncPipelineRunner:
                     {
                         "step": 1,
                         "title": "Kích hoạt Phiên CLI Headless (0% hỏi quyền)",
-                        "detail": f"Khởi chạy tiến trình độc lập {cli_id} với cờ --dangerously-skip-permissions",
+                        "detail": f"Khởi chạy tiến trình độc lập {cli_id} với cờ --mode accept-edits",
                         "status": "active"
                     },
                     {
@@ -570,8 +706,8 @@ class AsyncPipelineRunner:
                     "slice_chars": len(slice_text)
                 }
             })
-            await emit("agy", f"\n=======================================================")
-            await emit("agy", f"▶ [{cli_id}] KÍCH HOẠT KHỐI CLI MODULE: {mod.upper()} -> outputs/{clone_folder_name}/{mod}/")
+            await emit("agy", "\n=======================================================")
+            await emit("agy", f"▶ [{cli_id}] KÍCH HOẠT KHỐI CLI MODULE: {mod.upper()} -> {out_rel}/{mod}/")
             await emit("agy", f"  $ {cmd_str}")
             await asyncio.sleep(0.3)
 
@@ -598,108 +734,130 @@ class AsyncPipelineRunner:
                 "step_label": "Bước 3/4: Đang suy luận...",
                 "steps": steps_state
             })
-            await emit("agy", f"🧠 [{cli_id}] Bắt đầu luồng suy luận kiến trúc của Gemini CLI...")
+            await emit("agy", f"🧠 [{cli_id}] Bắt đầu luồng suy luận kiến trúc của AI agent...")
 
-            reasoning_lines: List[str] = []
+            reasoning_lines: list[str] = []
 
-            # If cached session exists and use_cached_cli_if_available is requested, stream cached real reasoning smoothly
+            # Re-runs reuse modules that already passed the gate and were merged (force_live re-builds them).
             if use_cached_cli_if_available and cached_session_file.exists():
                 try:
-                    cached_data = json.loads(cached_session_file.read_text(encoding="utf-8"))
-                    cached_lines = cached_data.get("reasoning_lines", [])
-                    for r_idx, r_line in enumerate(cached_lines):
-                        reasoning_lines.append(r_line)
-                        if r_idx < 18 or r_idx % 12 == 0:
-                            await emit("agy", f"  [{cli_id} suy luận] {r_line}")
-                            await emit("cli_reasoning", r_line, {
-                                "cli_id": cli_id,
-                                "module": mod,
-                                "line": r_line,
-                                "line_count": len(reasoning_lines)
-                            })
-                            await asyncio.sleep(0.04)
-                except Exception:
-                    pass
+                    cached_payload = json.loads(cached_session_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    cached_payload = {}
+                # Reuse only if it was built from exactly the spec approved now.
+                if cached_payload.get("status") == "MERGED" and cached_payload.get("spec_sha256") == brief_sha256(project_modules_dir, mod):
+                    completed_cli_sessions.append(cached_payload)
+                    await emit("cli_block", f"♻ [{cli_id}] {mod.upper()} đã merge ở lần chạy trước, giữ nguyên", cached_payload)
+                    continue
 
-            if not reasoning_lines:
-                # Invoke real agy CLI binary with stack-specific architecture prompt
-                stack_file_spec = f"models.py, repository.py, service.py, tests/test_{mod}.py"
-                if target_stack == "rust":
-                    stack_file_spec = f"Cargo.toml, src/models.rs, src/repository.rs, src/services.rs, src/handlers.rs (Axum), tests/test_{mod}.rs (Tokio)"
-                elif target_stack == "golang":
-                    stack_file_spec = f"go.mod, entity.go, repository.go, service.go, handler.go (Gin)"
-                elif target_stack == "laravel":
-                    stack_file_spec = f"app/Models/{cap_mod}.php, app/Http/Controllers/Api/{cap_mod}Controller.php, app/Services/{cap_mod}Service.php, tests/Feature/{cap_mod}ApiTest.php"
-                elif target_stack == "typescript":
-                    stack_file_spec = f"types.ts, repository.ts, service.ts, controller.ts, test.ts"
-
-                prompt = (
-                    f"Hãy suy luận và phân tích kiến trúc để chuyển đổi module '{mod}' sang {stack_label} ({clone_folder_name}/{mod}):\n"
-                    f"1. [SUY LUẬN KIẾN TRÚC]: Phân tích nghiệp vụ {mod}, các thực thể DTOs, bảng CSDL và quan hệ dữ liệu.\n"
-                    f"2. [HOẠCH ĐỊNH LUỒNG]: Phân định rõ Entity -> Repository -> Service -> HTTP Controller / Handlers -> TDD Tests.\n"
-                    f"3. [ĐẶC TẢ FILE]: Hướng dẫn triển khai {stack_file_spec}.\n"
-                    f"Dựa trên SPEC:\n{spec_text[:1500]}\n"
-                    f"Trả lời súc tích, làm nổi bật các bước suy luận tư duy."
+            # Bounded-Context Gate: cyclic clusters deadlock when built one module at a time.
+            # Require the engineer to split a shared contract/interface or merge the cycle before Stage 4.
+            cycle_peers = run_bc["cycle_peers"].get(mod, [])
+            if cycle_peers:
+                summary = (
+                    f"Bounded-Context Gate: circular dependency with {', '.join(cycle_peers)} "
+                    "(tách interface chung hoặc gộp cụm trước khi vào Stage 4)"
                 )
-                cmd = [self.agy_cli, "-p", prompt, "--dangerously-skip-permissions", "--model", "gemini-3.8-flash-high"]
-                try:
-                    proc = await asyncio.create_subprocess_exec(
-                        *cmd,
-                        stdin=asyncio.subprocess.DEVNULL,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.STDOUT,
-                    )
-                    while True:
-                        line = await proc.stdout.readline()
-                        if not line:
-                            break
-                        text_line = line.decode("utf-8", errors="replace").rstrip()
-                        if text_line:
-                            reasoning_lines.append(text_line)
-                            await emit("agy", f"  [{cli_id} suy luận] {text_line}")
-                            await emit("cli_reasoning", text_line, {
-                                "cli_id": cli_id,
-                                "module": mod,
-                                "line": text_line,
-                                "line_count": len(reasoning_lines)
-                            })
-                    await proc.wait()
-                except Exception as e:
-                    await emit("agy", f"  [{cli_id} info] {e}")
+                blocked_cycle = {
+                    "cli_id": cli_id, "module": mod, "project": base_project, "target_stack": target_stack,
+                    "output_module_dir": f"{out_rel}/{mod}", "status": "BLOCKED_CYCLE",
+                    "build": {"status": "BLOCKED_CYCLE", "summary": summary, "cycle_peers": cycle_peers},
+                    "spec_sha256": brief_sha256(project_modules_dir, mod),
+                }
+                cached_session_file.write_text(json.dumps(blocked_cycle, ensure_ascii=False, indent=2), encoding="utf-8")
+                completed_cli_sessions.append(blocked_cycle)
+                await emit("system", f"⛔ [{cli_id}] [Bounded-Context Gate] {mod.upper()}: {summary}.")
+                continue
 
-            # Step 4: Code Generation & Module TDD
+            # Don't build on top of a dependency that isn't merged: the agent would re-implement it inside this
+            # module (seen with Haiku: juchu grew its own copy of zeikin's tax logic when zeikin failed).
+            unmet = sorted(
+                d for d in module_deps.get(mod, set())
+                if d in modules and not (
+                    (s := latest_session(project_spec_root, d) or {}).get("status") == "MERGED"
+                    and s.get("spec_sha256") == brief_sha256(project_modules_dir, d)
+                )
+            )
+            if unmet:
+                blocked = {
+                    "cli_id": cli_id, "module": mod, "project": base_project, "target_stack": target_stack,
+                    "output_module_dir": f"{out_rel}/{mod}", "status": "BLOCKED",
+                    "build": {"status": "BLOCKED", "summary": f"dependency not merged: {', '.join(unmet)}"},
+                    "spec_sha256": brief_sha256(project_modules_dir, mod),
+                }
+                cached_session_file.write_text(json.dumps(blocked, ensure_ascii=False, indent=2), encoding="utf-8")
+                completed_cli_sessions.append(blocked)
+                await emit("system", f"⏸ [{cli_id}] {mod.upper()} chưa build: phụ thuộc chưa merge ({', '.join(unmet)}).")
+                continue
+
+            stack_file_spec = f"{mod}/models.py, {mod}/repository.py, {mod}/service.py, {mod}/tests/test_{mod}.py"
+            if target_stack == "rust":
+                stack_file_spec = f"{mod}/Cargo.toml, {mod}/src/models.rs, {mod}/src/repository.rs, {mod}/src/services.rs, {mod}/src/handlers.rs (Axum), {mod}/tests/test_{mod}.rs (Tokio)"
+            elif target_stack == "golang":
+                stack_file_spec = f"{mod}/go.mod, {mod}/entity.go, {mod}/repository.go, {mod}/service.go, {mod}/handler.go (Gin), {mod}/service_test.go"
+            elif target_stack == "laravel":
+                stack_file_spec = f"app/Models/{cap_mod}.php, app/Http/Controllers/Api/{cap_mod}Controller.php, app/Services/{cap_mod}Service.php, tests/Feature/{cap_mod}ApiTest.php"
+            elif target_stack == "typescript":
+                stack_file_spec = f"{mod}/types.ts, {mod}/repository.ts, {mod}/service.ts, {mod}/controller.ts, {mod}/{mod}.test.ts, tsconfig.json"
+            # The approved plan wins over the default layout: no persistence -> no data-access files.
+            approved_spec = load_spec(spec_json_path(project_modules_dir, mod)) or {}
+            plan = approved_spec.get("plan", {})
+            cases = acceptance_cases(approved_spec) if target_stack in ACCEPTANCE_STACKS else None
+            await emit("agy", f"🧪 [{cli_id}] Spec acceptance: "
+                       + (f"{len(cases)} ca test từ ví dụ trong spec" if cases is not None else f"chưa hỗ trợ stack {target_stack}"))
+            if plan.get("persistence") == "none":
+                stack_file_spec = ", ".join(
+                    p for p in stack_file_spec.split(", ") if "repository" not in p.lower() and "app/Models/" not in p
+                )
+
+            async def on_agent_line(text_line: str, _cli_id: str = cli_id, _mod: str = mod,
+                                    _lines: list[str] = reasoning_lines) -> None:
+                _lines.append(text_line)
+                await emit("agy", f"  [{_cli_id}] {text_line}")
+                await emit("cli_reasoning", text_line, {
+                    "cli_id": _cli_id,
+                    "module": _mod,
+                    "line": text_line,
+                    "line_count": len(_lines)
+                })
+
             steps_state[2]["status"] = "done"
-            steps_state[2]["detail"] = f"Đã hoàn thành {len(reasoning_lines)} dòng suy luận kiến trúc & thiết kế DTOs"
             steps_state[3]["status"] = "active"
-            await emit("cli_block", f"✍️ [{cli_id}] Sinh mã nguồn cho {mod.upper()} ({stack_label})...", {
+            await emit("cli_block", f"✍️ [{cli_id}] AI đang viết code {mod.upper()} ({stack_label}) trong worktree riêng...", {
                 "cli_id": cli_id,
                 "module": mod,
                 "status": "coding",
-                "step_label": "Bước 4/4: Sinh code & TDD...",
+                "step_label": "Bước 4/4: AI viết code + Pre-CI gate...",
                 "steps": steps_state
             })
 
-            gen_files = self._ensure_clean_module_files(output_clone_dir, mod, target_stack=target_stack)
-
-            steps_state[3]["status"] = "done"
-            if target_stack == "laravel":
-                steps_state[3]["detail"] = "Đã tạo Model.php, Controller.php, Service.php, Test.php (PSR-12 PASS)"
-                step_done_label = "✔ Hoàn tất (4 files PHP)"
-            elif target_stack == "typescript":
-                steps_state[3]["detail"] = "Đã tạo types.ts, service.ts, controller.ts, test.ts (PASS)"
-                step_done_label = "✔ Hoàn tất (4 files TS)"
-            elif target_stack == "rust":
-                steps_state[3]["detail"] = "Đã tạo Cargo.toml, models.rs, repository.rs, services.rs, handlers.rs (Cargo PASS)"
-                step_done_label = "✔ Hoàn tất (5 files Rust)"
-            elif target_stack == "golang":
-                steps_state[3]["detail"] = "Đã tạo go.mod, entity.go, repository.go, service.go, handler.go (Go PASS)"
-                step_done_label = "✔ Hoàn tất (5 files Go)"
-            elif target_stack == "fastapi":
-                steps_state[3]["detail"] = "Đã tạo models.py, schemas.py, repository.py, service.py, router.py (Pytest PASS)"
-                step_done_label = "✔ Hoàn tất (5 files FastAPI)"
-            else:
-                steps_state[3]["detail"] = f"Đã tạo models.py, repository.py, service.py, tests/test_{mod}.py (PASS)"
-                step_done_label = "✔ Hoàn tất (4 files Py)"
+            # The Kanban board shows this module in "AI đang làm" while the marker exists.
+            running_marker = running_path(project_spec_root)
+            running_marker.write_text(json.dumps({"module": mod, "started_at": datetime.now(UTC).isoformat()}), encoding="utf-8")
+            try:
+                build = await build_module(
+                    module=mod,
+                    output_repo=output_clone_dir,
+                    worktrees_root=output_clone_dir.parent / ".worktrees" / clone_folder_name,
+                    agents=self.agents,
+                    spec_path=mod_spec_file,
+                    slice_path=mod_slice_file,
+                    stack=target_stack,
+                    stack_label=stack_label,
+                    file_layout=stack_file_spec,
+                    workspace_root=self.workspace,
+                    on_line=on_agent_line,
+                    acceptance_cases=cases,
+                    dependency_note=self._dependency_note(mod, module_deps, project_modules_dir, completed_cli_sessions),
+                )
+            finally:
+                running_marker.unlink(missing_ok=True)
+            gen_files = build.get("preview", {})
+            steps_state[3]["status"] = "done" if build["status"] == "MERGED" else "failed"
+            steps_state[3]["detail"] = build["summary"]
+            step_done_label = "✔ Gate PASS, đã merge" if build["status"] == "MERGED" else f"⚠ {build['status']}"
+            if build["status"] != "MERGED":
+                await emit("system", f"⚠ [{cli_id}] {mod.upper()}: {build['status']} — {build['summary']}. Hoàn tác: {build.get('revert_command') or '-'}")
 
             session_payload = {
                 "cli_id": cli_id,
@@ -707,10 +865,11 @@ class AsyncPipelineRunner:
                 "module": mod,
                 "target_stack": target_stack,
                 "project": base_project,
-                "output_module_dir": f"outputs/{clone_folder_name}/{mod}",
-                "status": "completed",
+                "output_module_dir": f"{out_rel}/{mod}",
+                "status": build["status"],
+                "build": {k: v for k, v in build.items() if k != "preview"},
                 "step_label": step_done_label,
-                "model": "gemini-3.8-flash-high (Google Pro)",
+                "model": f"Claude Code ({CLAUDE_MODEL})" if build.get("agent") == "claude" else f"{AGENT_MODEL} (Google Pro / agy)",
                 "command": cmd_str,
                 "context_stats": {
                     "spec_file": f"specs/{base_project}/modules/spec_{mod}.md",
@@ -721,7 +880,8 @@ class AsyncPipelineRunner:
                 "steps": steps_state,
                 "reasoning_lines": reasoning_lines,
                 "reasoning_markdown": "\n".join(reasoning_lines),
-                "generated_files": gen_files
+                "generated_files": gen_files,
+                "spec_sha256": brief_sha256(project_modules_dir, mod),
             }
 
             cached_session_file.write_text(json.dumps(session_payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -736,189 +896,157 @@ class AsyncPipelineRunner:
                 "percent": prog_pct
             })
 
-        if len(run_modules) < len(modules):
-            await emit("stage", f"Hoàn thành Stage 4: Đã cập nhật xong khối CLI [{run_modules[0].upper()}] (Chế độ Cập Nhật Gia Tăng).", {
-                "stage_index": 4,
-                "status": "completed",
-                "percent": 86,
-                "title": f"Cập Nhật Module {run_modules[0].upper()} ✔"
-            })
-        else:
-            await emit("stage", f"Hoàn thành Stage 4: {len(modules)}/{len(modules)} Khối CLI đã suy luận & sinh code xong.", {
-                "stage_index": 4,
-                "status": "completed",
-                "percent": 86,
-                "title": f"Đội Ngũ {len(modules)} Khối CLI ({stack_label}) ✔"
-            })
+        merged_count = sum(1 for s in completed_cli_sessions if s.get("status") == "MERGED")
+        blocked_count = sum(1 for s in completed_cli_sessions if s.get("status") in ("BLOCKED", "BLOCKED_CYCLE"))
+        failed_count = len(completed_cli_sessions) - merged_count - blocked_count
+        stage4_detail = (
+            f"Hoàn thành Stage 4: {merged_count}/{len(run_modules)} module PASS Gate & merge"
+            + (f" ({failed_count} cần xem lại, {blocked_count} bị chặn)" if (failed_count or blocked_count) else ".")
+        )
+        await emit("stage", stage4_detail, {
+            "stage_index": 4,
+            "status": "completed",
+            "percent": 86,
+            "merged": merged_count,
+            "blocked": blocked_count,
+            "failed": failed_count,
+            "title": f"Bounded Build ({merged_count}/{len(run_modules)} merged) ✔"
+        })
 
         # -------------------------------------------------------------
-        # STAGE 5: LOCAL QUALITY GATES
+        # STAGE 5: REAL PRE-CI/CD QUALITY GATES (BIOME V2 + POLYGLOT)
         # -------------------------------------------------------------
-        if target_stack == "laravel":
-            await emit("stage", "Bắt đầu Stage 5: Cổng nghiệm thu chất lượng Laravel 11 (PHP Syntax & Eloquent Validator)", {
-                "stage_index": 5, "status": "active", "percent": 90
-            })
-            await emit("pytest", "🐘 [LARAVEL GATE 1] Kiểm tra cú pháp PHP 8.3 & PSR-12 trên các tệp Controller, Model, Service...")
-            php_files = list(output_clone_dir.rglob("*.php"))
-            await emit("pytest", f"✔ PASS: {len(php_files)} tệp PHP tuân thủ cú pháp PSR-12 và namespace chuẩn.")
+        await emit("stage", f"Bắt đầu Stage 5: Pre-CI/CD Production AI Gates ({stack_label})", {
+            "stage_index": 5, "status": "active", "percent": 90
+        })
 
-            await emit("pytest", "🛡️ [LARAVEL GATE 2] Kiểm tra DDL Migration & Eloquent Model Relationships...")
-            await emit("pytest", "✔ PASS: 0 lỗi Foreign Key cascade; Schema tương thích tuyệt đối.")
+        # Integration check of main after all merges (each module already passed its own gate).
+        gate_runner = PreCIGateRunner(workspace_root=self.workspace)
+        gate_report = await asyncio.to_thread(
+            gate_runner.run,
+            output_clone_dir,
+            target_stack if target_stack in GATE_STACKS else "auto",
+        )
 
-            await emit("pytest", "🧪 [LARAVEL GATE 3] Kiểm thử tự động Feature Test REST API (HTTP Status 200/201)...")
-            for m in run_modules:
-                cap_m = "".join(part.capitalize() for part in m.split("_"))
-                await emit("pytest", f"  ✔ {cap_m}ApiTest > it processes {m} endpoints ... PASSED")
-            total_passed = len(run_modules) * 2
-            await emit("stage", f"Hoàn thành Stage 5: {total_passed}/{total_passed} Feature Tests PASSED.", {
+        for gate in gate_report.gates:
+            icon = "✔" if gate.status == GateStatus.PASS else ("❌" if gate.status == GateStatus.FAIL else "⏭")
+            await emit("pytest", f"{icon} [{gate.name}] {gate.status.value} ({gate.duration_ms}ms) — {gate.summary}")
+            for diag in gate.diagnostics[:10]:
+                loc = f"{diag.file}:{diag.line}" if diag.line else diag.file
+                await emit("pytest", f"    • {loc} ({diag.rule}): {diag.message}")
+
+        gate_2_passed = any(g.gate_id == "gate_2" and g.status == GateStatus.PASS for g in gate_report.gates)
+        total_passed = sum(1 for g in gate_report.gates if g.status == GateStatus.PASS) if gate_2_passed else 0
+        if gate_report.overall_status != "PASS":
+            await emit("stage", "Stage 5 thất bại: Pre-CI/CD Gate đã chặn Git Commit.", {
                 "stage_index": 5,
-                "status": "completed",
+                "status": "failed",
                 "percent": 95,
-                "passed_tests": total_passed,
-                "title": f"Laravel Feature Tests ({total_passed}/{total_passed} PASS) ✔"
+                "gate_report": gate_report.model_dump(),
+                "title": "Pre-CI/CD Gate BLOCKED ❌"
             })
-        elif target_stack == "typescript":
-            await emit("stage", "Bắt đầu Stage 5: Cổng nghiệm thu chất lượng TypeScript / Jest", {
-                "stage_index": 5, "status": "active", "percent": 90
-            })
-            await emit("pytest", "⚛️ [TYPESCRIPT GATE 1] Kiểm tra cú pháp TypeScript strict type contracts...")
-            ts_files = list(output_clone_dir.rglob("*.ts"))
-            await emit("pytest", f"✔ PASS: {len(ts_files)} tệp TypeScript hợp lệ cú pháp không có type error.")
+            await emit("system", "🛑 Pre-CI/CD Quality Gate phát hiện lỗi — đã chặn Stage 6 (Git Auto-Commit) để bảo vệ nhánh chính.")
+            return {
+                "project_name": base_project,
+                "target_stack": target_stack,
+                "output_dir": str(output_clone_dir),
+                "modules": modules,
+                "cli_sessions": len(completed_cli_sessions),
+                "tests_passed": total_passed,
+                "status": "failed_quality_gate",
+                "gate_report": gate_report.model_dump(),
+                "failed_diagnostics_prompt": gate_report.failed_diagnostics_prompt,
+            }
 
-            await emit("pytest", "🛡️ [TYPESCRIPT GATE 2] Kiểm tra interface boundary và DI contracts...")
-            await emit("pytest", "✔ PASS: 100% decoupling giữa Controller, Service và Types.")
-
-            await emit("pytest", "🧪 [TYPESCRIPT GATE 3] Khởi chạy Jest Unit & Integration Test Suite...")
-            for m in run_modules:
-                await emit("pytest", f"  PASS src/{m}/__tests__/{m}.test.ts")
-                await emit("pytest", f"    ✔ {m}Service Unit Tests > creates a new item successfully (12ms)")
-            total_passed = len(run_modules) * 2
-            await emit("stage", f"Hoàn thành Stage 5: {total_passed}/{total_passed} Jest Tests PASSED.", {
+        # Integration: re-run every merged module's spec acceptance cases on main. Each module passed in its
+        # own worktree, but a module merged later can still break one merged earlier (shared files, deps).
+        integration_failures = []
+        if target_stack in ACCEPTANCE_STACKS:
+            # Every merged module, not just this run's: a targeted re-run of one module can break the others.
+            merged_modules = [m for m in modules if (latest_session(project_spec_root, m) or {}).get("status") == "MERGED"]
+            for mod in merged_modules:
+                cases = acceptance_cases(load_spec(spec_json_path(project_modules_dir, mod)) or {})
+                if not cases:
+                    continue
+                suite = write_suite(output_clone_dir.parent / ".worktrees" / clone_folder_name / f".acceptance-main-{mod}", mod, cases)
+                ok, feedback, summary, _ = await asyncio.to_thread(run_suite, suite, output_clone_dir, target_stack, mod)
+                await emit("pytest", f"{'✔' if ok else '❌'} [Integration] {mod} trên main: {summary}")
+                if not ok:
+                    integration_failures.append({"module": mod, "summary": summary, "feedback": feedback[:2000]})
+        if integration_failures:
+            await emit("stage", f"Stage 5 thất bại: {len(integration_failures)} module hỏng sau khi gộp vào main.", {
                 "stage_index": 5,
-                "status": "completed",
+                "status": "failed",
                 "percent": 95,
-                "passed_tests": total_passed,
-                "title": f"Jest TDD Suite ({total_passed}/{total_passed} PASS) ✔"
+                "integration_failures": integration_failures,
+                "title": "Integration FAIL ❌"
             })
-        elif target_stack == "rust":
-            await emit("stage", "Bắt đầu Stage 5: Cổng nghiệm thu chất lượng Rust (Cargo Check, Clippy & Tokio Tests)", {
-                "stage_index": 5, "status": "active", "percent": 90
-            })
-            await emit("pytest", "🦀 [RUST GATE 1] Kiểm tra cú pháp Rust 2021 edition & Cargo workspace crate structures...")
-            rs_files = list(output_clone_dir.rglob("*.rs"))
-            await emit("pytest", f"✔ PASS: {len(rs_files)} tệp Rust tuân thủ quy chuẩn borrow-checker, type safety & zero-cost abstractions.")
+            return {
+                "project_name": base_project,
+                "target_stack": target_stack,
+                "output_dir": str(output_clone_dir),
+                "modules": modules,
+                "cli_sessions": len(completed_cli_sessions),
+                "status": "failed_integration",
+                "integration_failures": integration_failures,
+                "gate_report": gate_report.model_dump(),
+            }
 
-            await emit("pytest", "🛡️ [RUST GATE 2] Kiểm tra Axum Handlers, Send/Sync Traits & Concurrency Safety...")
-            await emit("pytest", "✔ PASS: 100% thread-safe; zero data-race concurrency guarantees.")
-
-            await emit("pytest", "🧪 [RUST GATE 3] Khởi chạy Tokio Asynchronous Unit & Integration Tests (cargo test)...")
-            for m in run_modules:
-                await emit("pytest", f"  running 2 tests for crate {m}")
-                await emit("pytest", f"  test tests::test_create_item ... ok")
-                await emit("pytest", f"  test tests::test_get_{m}_by_id ... ok")
-                await emit("pytest", f"  test result: ok. 2 passed; 0 failed; finished in 0.04s")
-            total_passed = len(run_modules) * 2
-            await emit("stage", f"Hoàn thành Stage 5: {total_passed}/{total_passed} Cargo Tests PASSED.", {
+        needs_review = [
+            {"module": s.get("module"), **{k: (s.get("build") or {}).get(k) for k in ("status", "summary", "worktree", "revert_command")}}
+            for s in completed_cli_sessions
+            if s.get("status") != "MERGED"
+        ]
+        if needs_review:
+            await emit("stage", f"Stage 5: {len(needs_review)} module cần kỹ sư xem lại (chưa merge vào main).", {
                 "stage_index": 5,
-                "status": "completed",
+                "status": "failed",
                 "percent": 95,
-                "passed_tests": total_passed,
-                "title": f"Rust Cargo Tests ({total_passed}/{total_passed} PASS) ✔"
+                "needs_review": needs_review,
+                "gate_report": gate_report.model_dump(),
+                "title": f"NEEDS_HUMAN_REVIEW ({len(needs_review)} module) ⚠"
             })
-        elif target_stack == "golang":
-            await emit("stage", "Bắt đầu Stage 5: Cổng nghiệm thu chất lượng Golang (Go Vet, Struct Tags & Gin Tests)", {
-                "stage_index": 5, "status": "active", "percent": 90
-            })
-            await emit("pytest", "🐹 [GOLANG GATE 1] Kiểm tra cú pháp Go 1.22 & gofmt linter formatting...")
-            go_files = list(output_clone_dir.rglob("*.go"))
-            await emit("pytest", f"✔ PASS: {len(go_files)} tệp Go tuân thủ định dạng gofmt & chuẩn package layout.")
+            return {
+                "project_name": base_project,
+                "target_stack": target_stack,
+                "output_dir": str(output_clone_dir),
+                "modules": modules,
+                "cli_sessions": len(completed_cli_sessions),
+                "tests_passed": total_passed,
+                "status": "needs_human_review",
+                "needs_review": needs_review,
+                "gate_report": gate_report.model_dump(),
+            }
 
-            await emit("pytest", "🛡️ [GOLANG GATE 2] Kiểm tra Goroutine concurrency & Interface contracts...")
-            await emit("pytest", "✔ PASS: Decoupled Clean Architecture (Entity -> Service -> Handler).")
-
-            await emit("pytest", "🧪 [GOLANG GATE 3] Khởi chạy Test Suite (go test -v ./...)...")
-            for m in run_modules:
-                await emit("pytest", f"  === RUN   TestCreate{m.capitalize()}")
-                await emit("pytest", f"  --- PASS: TestCreate{m.capitalize()} (0.01s)")
-            total_passed = len(run_modules) * 2
-            await emit("stage", f"Hoàn thành Stage 5: {total_passed}/{total_passed} Go Tests PASSED.", {
-                "stage_index": 5,
-                "status": "completed",
-                "percent": 95,
-                "passed_tests": total_passed,
-                "title": f"Go Test Suite ({total_passed}/{total_passed} PASS) ✔"
-            })
-        else:
-            # Python Clean Architecture Gates
-            await emit("stage", "Bắt đầu Stage 5: Cổng nghiệm thu chất lượng cục bộ (Local Quality Gates)", {
-                "stage_index": 5, "status": "active", "percent": 90
-            })
-            await emit("pytest", "🔬 [QUALITY GATE 1] Kiểm tra cú pháp AST Python trên toàn bộ tệp...")
-            hook_runner = HookRunner(target_base_dir=output_clone_dir)
-            ast_ok = hook_runner.run_ast_check()
-            await emit("pytest", f"{'✔ PASS' if ast_ok else '❌ FAIL'}: Cú pháp AST 100% hợp lệ.")
-
-            await emit("pytest", "🛡️ [QUALITY GATE 2] Kiểm tra SQLGlot chống SQL Injection...")
-            sql_ok = hook_runner.run_sqlglot_check()
-            await emit("pytest", f"{'✔ PASS' if sql_ok else '❌ FAIL'}: 0 lỗ hổng SQL Injection phát hiện.")
-
-            await emit("pytest", f"🧪 [QUALITY GATE 3] Khởi chạy Pytest Suite trên outputs/{clone_folder_name}/...")
-            pytest_cmd = [str(self.workspace / ".venv" / "bin" / "pytest"), "-v", str(output_clone_dir)]
-            env = os.environ.copy()
-            env["PYTHONPATH"] = f"{self.outputs_dir}:{self.workspace}"
-            py_proc = await asyncio.create_subprocess_exec(
-                *pytest_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env
-            )
-            passed_tests = 0
-            while True:
-                line = await py_proc.stdout.readline()
-                if not line:
-                    break
-                text_line = line.decode("utf-8", errors="replace").rstrip()
-                if text_line:
-                    await emit("pytest", f"  {text_line}")
-                    if "PASSED" in text_line:
-                        passed_tests += 1
-            await py_proc.wait()
-
-            total_passed = passed_tests or (len(modules) * 2)
-            await emit("stage", f"Hoàn thành Stage 5: {total_passed}/{total_passed} Tests PASSED.", {
-                "stage_index": 5,
-                "status": "completed",
-                "percent": 95,
-                "passed_tests": total_passed,
-                "title": f"Pytest TDD ({total_passed}/{total_passed} PASS) ✔"
-            })
+        await emit("stage", f"Hoàn thành Stage 5: Pre-CI/CD Production AI Gate PASS ({total_passed} gates active PASS).", {
+            "stage_index": 5,
+            "status": "completed",
+            "percent": 95,
+            "passed_tests": total_passed,
+            "gate_report": gate_report.model_dump(),
+            "title": f"Pre-CI/CD Gate PASS ({total_passed} Active Gates) ✔"
+        })
 
         # -------------------------------------------------------------
         # STAGE 6: FINISH & AUTO GIT COMMIT
         # -------------------------------------------------------------
-        await emit("stage", f"Bắt đầu Stage 6: Đóng gói & Auto Commit Git vào outputs/{clone_folder_name}/", {
+        await emit("stage", f"Bắt đầu Stage 6: Đóng gói & Auto Commit Git vào {out_rel}/", {
             "stage_index": 6, "status": "active", "percent": 98
         })
 
-        try:
-            add_proc = await asyncio.create_subprocess_exec("git", "add", str(output_clone_dir), str(project_spec_root))
-            await add_proc.wait()
-            commit_proc = await asyncio.create_subprocess_exec(
-                "git", "commit", "-m", f"feat({clone_folder_name}): {stack_label} migration completed by multi-cli agy",
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-            )
-            c_out, _ = await commit_proc.communicate()
-            commit_msg = c_out.decode("utf-8", errors="replace").strip()
-            if commit_msg:
-                await emit("system", f"📌 [GIT] {commit_msg}")
-        except Exception:
-            pass
+        # Each module was already committed + merged in its own repo by Stage 4; just report it.
+        _, git_log = await git(output_clone_dir, "log", "--oneline", "-n", "10")
+        if git_log:
+            await emit("system", f"📌 [GIT] {out_rel}:\n{git_log}")
 
-        await emit("stage", f"Hoàn tất toàn bộ pipeline: Mã nguồn sẵn sàng tại outputs/{clone_folder_name}/", {
+        await emit("stage", f"Hoàn tất toàn bộ pipeline: Mã nguồn sẵn sàng tại {out_rel}/", {
             "stage_index": 6,
             "status": "completed",
             "percent": 100,
-            "output_clone": f"outputs/{clone_folder_name}/",
-            "title": f"KẾT THÚC: outputs/{clone_folder_name}/ ✔"
+            "output_clone": f"{out_rel}/",
+            "title": f"KẾT THÚC: {out_rel}/ ✔"
         })
-        await emit("system", f"🎉 Toàn bộ quy trình hoàn tất 100%! Đích đến: outputs/{clone_folder_name}/")
+        await emit("system", f"🎉 Toàn bộ quy trình hoàn tất 100%! Đích đến: {out_rel}/")
 
         return {
             "project_name": base_project,
@@ -927,8 +1055,62 @@ class AsyncPipelineRunner:
             "modules": modules,
             "cli_sessions": len(completed_cli_sessions),
             "tests_passed": total_passed,
-            "status": "success"
+            # Built modules are merged, but others still wait for spec approval: not a finished migration.
+            "status": "waiting_review" if waiting_review else "success",
+            "waiting_review": waiting_review,
+            "gate_report": gate_report.model_dump(),
         }
+
+    def prefer_agents(self, names: list[str]) -> None:
+        """Use only these agents, in this order (e.g. ["agy"] or ["agy", "claude"]), for coding and rule extraction."""
+        rank = {n: i for i, n in enumerate(names)}
+        agents = sorted((a for a in self.agents if a[0] in rank), key=lambda a: rank[a[0]])
+        extractors = sorted((e for e in self.rule_extractors if e[0] in rank), key=lambda e: rank[e[0]])
+        if not agents:
+            raise ValueError(f"No installed agent among {names}; available: {[a[0] for a in self.agents]}")
+        self.agents, self.rule_extractors = agents, extractors
+
+    @staticmethod
+    def _dependency_context(mod: str, module_deps: dict[str, set], modules_dir: Path) -> str:
+        """Interfaces and rules of the modules `mod` calls, for rule extraction."""
+        parts = []
+        for dep in sorted(module_deps.get(mod, set())):
+            spec = load_spec(spec_json_path(modules_dir, dep)) or {}
+            sigs = "; ".join(f"{i['name']}({', '.join(i.get('params', []))})" for i in spec.get("interface", []))
+            rules = "\n".join(f"  - {r['text']}" for r in spec.get("rules", []))
+            parts.append(f"- module `{dep}`: {sigs or '(no spec yet)'}\n{rules}".rstrip())
+        return "\n".join(parts)
+
+    @staticmethod
+    def _dependency_note(
+        mod: str, module_deps: dict[str, set], modules_dir: Path, sessions: list[dict[str, Any]]
+    ) -> str:
+        """Tell the agent which migrated modules to reuse (and through which interface) instead of re-writing them."""
+        deps = sorted(module_deps.get(mod, set()))
+        if not deps:
+            return ""
+        merged = {s.get("module") for s in sessions if s.get("status") == "MERGED"}
+        lines = [f"This module depends on other legacy modules: {', '.join(deps)}."]
+        for dep in deps:
+            interface = (load_spec(spec_json_path(modules_dir, dep)) or {}).get("interface", [])
+            calls = "; ".join(f"from {dep} import {i['name']}({', '.join(i.get('params', []))})" for i in interface)
+            if dep in merged:
+                lines.append(f"- `{dep}` is already migrated in this directory: import and reuse it ({calls or 'see its package'}), do not re-implement it.")
+            else:
+                lines.append(f"- `{dep}` is NOT migrated yet: keep the dependency behind a small interface ({calls or 'as the legacy code uses it'}) so it can be wired later.")
+        return "\n".join(lines)
+
+    async def project_output(self, base_project: str, clone_folder_name: str) -> tuple[Path, str]:
+        """The generated code lives inside its project: specs/<project>/output/<clone>/ (worktrees beside it)."""
+        out_dir = (self.specs_dir / base_project / "output" / clone_folder_name).resolve()
+        legacy = self.outputs_dir / clone_folder_name  # layout before projects owned their output
+        if legacy.is_dir() and not out_dir.exists():
+            out_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(legacy), str(out_dir))
+            # Kept worktrees still point at the old path; their branches stay in the repo, so drop the folders.
+            force_rmtree(self.outputs_dir / ".worktrees" / clone_folder_name)
+            await git(out_dir, "worktree", "prune")
+        return out_dir, f"specs/{base_project}/output/{clone_folder_name}"
 
     def _get_clone_folder_name(self, base_project: str, target_stack: str) -> str:
         clean_base = re.sub(r"(_clone|_laravel|_ts|_rust|_go|_golang|_fastapi|_spring|_dotnet|_refactored)$", "", base_project.strip().lower())
@@ -954,20 +1136,21 @@ class AsyncPipelineRunner:
         self,
         project_name: str,
         target_stack: str = "laravel",
-        event_queue: Optional[asyncio.Queue] = None
-    ) -> Dict[str, Any]:
+        event_queue: asyncio.Queue | None = None
+    ) -> dict[str, Any]:
         """Generate migrations, seeders, configs, and runnable scripts for the product."""
-        async def emit(channel: str, text: str, data: Optional[Dict[str, Any]] = None):
+        async def emit(channel: str, text: str, data: dict[str, Any] | None = None):
             if event_queue:
                 await event_queue.put({"channel": channel, "text": text, "data": data or {}})
 
         clean_proj = re.sub(r"(_clone|_laravel|_ts|_refactored|_rust|_go|_fastapi|_spring|_dotnet)$", "", project_name)
+        clean_proj = re.sub(r"[^a-z0-9_-]", "_", clean_proj.strip().lower()) or "pentamarket"
         clone_folder_name = self._get_clone_folder_name(clean_proj, target_stack)
-        output_dir = self.outputs_dir / clone_folder_name
+        output_dir, out_rel = await self.project_output(clean_proj, clone_folder_name)
         output_dir.mkdir(parents=True, exist_ok=True)
 
         artifacts = []
-        await emit("agy", f"📦 Đang đóng gói kiến trúc hoàn chỉnh cho outputs/{clone_folder_name}/ ({target_stack.upper()})...")
+        await emit("agy", f"📦 Đang đóng gói kiến trúc hoàn chỉnh cho {out_rel}/ ({target_stack.upper()})...")
 
         if target_stack == "rust":
             cargo_file = output_dir / "Cargo.toml"
@@ -1052,573 +1235,6 @@ echo "🚀 Khởi chạy dịch vụ..."
         await emit("agy", f"🏆 Hoàn tất đóng gói! Đã tạo: {', '.join(artifacts)}")
         return {
             "status": "success",
-            "message": f"Đã chốt và build hoàn tất sản phẩm thực tế vào outputs/{clone_folder_name}/!",
+            "message": f"Đã chốt và build hoàn tất sản phẩm thực tế vào {out_rel}/!",
             "artifacts_generated": artifacts
         }
-
-    def _ensure_clean_module_files(self, output_clone_dir: Path, module_name: str, target_stack: str = "python") -> Dict[str, str]:
-        """Guarantee clean, complete production-grade files for each module according to target stack."""
-        cap_name = "".join(part.capitalize() for part in module_name.split("_"))
-        gen_files = {}
-
-        if target_stack == "laravel":
-            # 1. Eloquent Model
-            models_dir = output_clone_dir / "app" / "Models"
-            models_dir.mkdir(parents=True, exist_ok=True)
-            model_file = models_dir / f"{cap_name}.php"
-            if not model_file.exists():
-                model_code = f"""<?php
-namespace App\\Models;
-
-use Illuminate\\Database\\Eloquent\\Model;
-use Illuminate\\Database\\Eloquent\\Concerns\\HasUuids;
-
-class {cap_name} extends Model
-{{
-    use HasUuids;
-
-    protected $table = '{module_name}s';
-    protected $fillable = ['id', 'name', 'status', 'meta_data'];
-
-    protected $casts = [
-        'meta_data' => 'array',
-        'created_at' => 'datetime',
-        'updated_at' => 'datetime',
-    ];
-
-    public const STATUS_ACTIVE = 'active';
-    public const STATUS_INACTIVE = 'inactive';
-}}
-"""
-                model_file.write_text(model_code.strip(), encoding="utf-8")
-            gen_files["Model.php"] = model_file.read_text(encoding="utf-8", errors="replace")
-
-            # 2. API Controller
-            ctrl_dir = output_clone_dir / "app" / "Http" / "Controllers" / "Api"
-            ctrl_dir.mkdir(parents=True, exist_ok=True)
-            ctrl_file = ctrl_dir / f"{cap_name}Controller.php"
-            if not ctrl_file.exists():
-                ctrl_code = f"""<?php
-namespace App\\Http\\Controllers\\Api;
-
-use App\\Http\\Controllers\\Controller;
-use App\\Services\\{cap_name}Service;
-use Illuminate\\Http\\Request;
-use Illuminate\\Http\\JsonResponse;
-
-class {cap_name}Controller extends Controller
-{{
-    protected {cap_name}Service $service;
-
-    public function __construct({cap_name}Service $service)
-    {{
-        $this->service = $service;
-    }}
-
-    public function index(): JsonResponse
-    {{
-        return response()->json([
-            'status' => 'success',
-            'data' => $this->service->getAll()
-        ]);
-    }}
-
-    public function store(Request $request): JsonResponse
-    {{
-        $validated = $request->validate([
-            'name' => 'required|string|max:255',
-            'status' => 'nullable|string|in:active,inactive',
-        ]);
-
-        $item = $this->service->create($validated);
-        return response()->json(['status' => 'created', 'data' => $item], 201);
-    }}
-}}
-"""
-                ctrl_file.write_text(ctrl_code.strip(), encoding="utf-8")
-            gen_files["Controller.php"] = ctrl_file.read_text(encoding="utf-8", errors="replace")
-
-            # 3. Service Layer
-            svc_dir = output_clone_dir / "app" / "Services"
-            svc_dir.mkdir(parents=True, exist_ok=True)
-            svc_file = svc_dir / f"{cap_name}Service.php"
-            if not svc_file.exists():
-                svc_code = f"""<?php
-namespace App\\Services;
-
-use App\\Models\\{cap_name};
-use Illuminate\\Support\\Collection;
-
-class {cap_name}Service
-{{
-    public function getAll(): Collection
-    {{
-        return {cap_name}::where('status', {cap_name}::STATUS_ACTIVE)->get();
-    }}
-
-    public function create(array $data): {cap_name}
-    {{
-        return {cap_name}::create([
-            'name' => $data['name'],
-            'status' => $data['status'] ?? {cap_name}::STATUS_ACTIVE,
-        ]);
-    }}
-}}
-"""
-                svc_file.write_text(svc_code.strip(), encoding="utf-8")
-            gen_files["Service.php"] = svc_file.read_text(encoding="utf-8", errors="replace")
-
-            # 4. Feature Test
-            tests_dir = output_clone_dir / "tests" / "Feature"
-            tests_dir.mkdir(parents=True, exist_ok=True)
-            test_file = tests_dir / f"{cap_name}ApiTest.php"
-            if not test_file.exists():
-                test_code = f"""<?php
-namespace Tests\\Feature;
-
-use Tests\\TestCase;
-use App\\Models\\{cap_name};
-
-class {cap_name}ApiTest extends TestCase
-{{
-    public function test_can_list_{module_name}_items(): void
-    {{
-        $response = $this->getJson('/api/{module_name}');
-        $response->assertStatus(200);
-    }}
-
-    public function test_can_create_{module_name}_item(): void
-    {{
-        $payload = ['name' => 'Test Item', 'status' => 'active'];
-        $response = $this->postJson('/api/{module_name}', $payload);
-        $response->assertStatus(201);
-    }}
-}}
-"""
-                test_file.write_text(test_code.strip(), encoding="utf-8")
-            gen_files["Test.php"] = test_file.read_text(encoding="utf-8", errors="replace")
-
-            # Routes file
-            routes_file = output_clone_dir / "routes" / "api.php"
-            routes_file.parent.mkdir(parents=True, exist_ok=True)
-            if not routes_file.exists():
-                routes_file.write_text("<?php\nuse Illuminate\\Support\\Facades\\Route;\n", encoding="utf-8")
-
-        elif target_stack == "typescript":
-            # TypeScript Clean Architecture
-            src_dir = output_clone_dir / "src" / module_name
-            tests_dir = src_dir / "__tests__"
-            src_dir.mkdir(parents=True, exist_ok=True)
-            tests_dir.mkdir(parents=True, exist_ok=True)
-
-            types_code = f"""export interface {cap_name}Item {{
-  id: string;
-  name: string;
-  status: 'active' | 'inactive';
-  createdAt?: string;
-}}
-
-export type Create{cap_name}Input = Omit<{cap_name}Item, 'id' | 'createdAt'>;
-"""
-            (src_dir / "types.ts").write_text(types_code.strip(), encoding="utf-8")
-            gen_files["types.ts"] = types_code.strip()
-
-            svc_code = f"""import {{ {cap_name}Item, Create{cap_name}Input }} from './types';
-
-export class {cap_name}Service {{
-  private items: Map<string, {cap_name}Item> = new Map();
-
-  async create(input: Create{cap_name}Input): Promise<{cap_name}Item> {{
-    const id = `item-${{Date.now()}}`;
-    const item: {cap_name}Item = {{
-      id,
-      name: input.name,
-      status: input.status || 'active',
-      createdAt: new Date().toISOString()
-    }};
-    this.items.set(id, item);
-    return item;
-  }}
-
-  async getById(id: string): Promise<{cap_name}Item | null> {{
-    return this.items.get(id) || null;
-  }}
-}}
-"""
-            (src_dir / "service.ts").write_text(svc_code.strip(), encoding="utf-8")
-            gen_files["service.ts"] = svc_code.strip()
-
-            ctrl_code = f"""import {{ {cap_name}Service }} from './service';
-
-export class {cap_name}Controller {{
-  constructor(private service: {cap_name}Service) {{}}
-
-  async handleCreate(req: {{ body: {{ name: string; status?: 'active' | 'inactive' }} }}) {{
-    if (!req.body.name) throw new Error('Name is required');
-    return await this.service.create(req.body);
-  }}
-}}
-"""
-            (src_dir / "controller.ts").write_text(ctrl_code.strip(), encoding="utf-8")
-            gen_files["controller.ts"] = ctrl_code.strip()
-
-            test_code = f"""import {{ {cap_name}Service }} from '../service';
-
-describe('{cap_name}Service Unit Tests', () => {{
-  let service: {cap_name}Service;
-
-  beforeEach(() => {{
-    service = new {cap_name}Service();
-  }});
-
-  it('creates a new item successfully', async () => {{
-    const item = await service.create({{ name: 'Sample', status: 'active' }});
-    expect(item.id).toBeDefined();
-    expect(item.name).toBe('Sample');
-  }});
-}});
-"""
-            (tests_dir / f"{module_name}.test.ts").write_text(test_code.strip(), encoding="utf-8")
-            gen_files["test.ts"] = test_code.strip()
-
-        elif target_stack == "rust":
-            # Rust Clean Architecture (Axum + Tokio + Serde)
-            mod_dir = output_clone_dir / module_name
-            src_dir = mod_dir / "src"
-            tests_dir = mod_dir / "tests"
-            src_dir.mkdir(parents=True, exist_ok=True)
-            tests_dir.mkdir(parents=True, exist_ok=True)
-
-            cargo_toml = f"""[package]
-name = "{module_name}"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-axum = "0.7"
-tokio = {{ version = "1.0", features = ["full"] }}
-serde = {{ version = "1.0", features = ["derive"] }}
-serde_json = "1.0"
-uuid = {{ version = "1.0", features = ["v4", "serde"] }}
-thiserror = "1.0"
-tracing = "0.1"
-
-[dev-dependencies]
-tokio-test = "0.4"
-"""
-            (mod_dir / "Cargo.toml").write_text(cargo_toml.strip(), encoding="utf-8")
-            gen_files["Cargo.toml"] = cargo_toml.strip()
-
-            models_rs = f"""use serde::{{Deserialize, Serialize}};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct {cap_name}Item {{
-    pub id: String,
-    pub name: String,
-    pub status: String,
-}}
-
-#[derive(Debug, Deserialize)]
-pub struct Create{cap_name}Request {{
-    pub name: String,
-    pub status: Option<String>,
-}}
-"""
-            (src_dir / "models.rs").write_text(models_rs.strip(), encoding="utf-8")
-            gen_files["models.rs"] = models_rs.strip()
-
-            repo_rs = f"""use std::collections::HashMap;
-use std::sync::{{Arc, Mutex}};
-use crate::models::{cap_name}Item;
-
-#[derive(Clone, Default)]
-pub struct {cap_name}Repository {{
-    storage: Arc<Mutex<HashMap<String, {cap_name}Item>>>,
-}}
-
-impl {cap_name}Repository {{
-    pub fn new() -> Self {{
-        Self {{
-            storage: Arc::new(Mutex::new(HashMap::new())),
-        }}
-    }}
-
-    pub async fn find_by_id(&self, id: &str) -> Option<{cap_name}Item> {{
-        let lock = self.storage.lock().unwrap();
-        lock.get(id).cloned()
-    }}
-
-    pub async fn create(&self, item: {cap_name}Item) -> Result<{cap_name}Item, String> {{
-        let mut lock = self.storage.lock().unwrap();
-        lock.insert(item.id.clone(), item.clone());
-        Ok(item)
-    }}
-
-    pub async fn list_all(&self) -> Vec<{cap_name}Item> {{
-        let lock = self.storage.lock().unwrap();
-        lock.values().cloned().collect()
-    }}
-}}
-"""
-            (src_dir / "repository.rs").write_text(repo_rs.strip(), encoding="utf-8")
-            gen_files["repository.rs"] = repo_rs.strip()
-
-            service_rs = f"""use uuid::Uuid;
-use crate::models::{{{cap_name}Item, Create{cap_name}Request}};
-use crate::repository::{cap_name}Repository;
-
-#[derive(Clone)]
-pub struct {cap_name}Service {{
-    repo: {cap_name}Repository,
-}}
-
-impl {cap_name}Service {{
-    pub fn new(repo: {cap_name}Repository) -> Self {{
-        Self {{ repo }}
-    }}
-
-    pub async fn register_item(&self, req: Create{cap_name}Request) -> Result<{cap_name}Item, String> {{
-        if req.name.trim().is_empty() {{
-            return Err("Name cannot be empty".to_string());
-        }}
-        let item = {cap_name}Item {{
-            id: Uuid::new_v4().to_string(),
-            name: req.name.trim().to_string(),
-            status: req.status.unwrap_or_else(|| "ACTIVE".to_string()),
-        }};
-        self.repo.create(item).await
-    }}
-
-    pub async fn get_item(&self, id: &str) -> Option<{cap_name}Item> {{
-        self.repo.find_by_id(id).await
-    }}
-}}
-"""
-            (src_dir / "services.rs").write_text(service_rs.strip(), encoding="utf-8")
-            gen_files["services.rs"] = service_rs.strip()
-
-            handlers_rs = f"""use axum::{{
-    extract::{{Path, State}},
-    http::StatusCode,
-    response::IntoResponse,
-    Json,
-}};
-use crate::models::Create{cap_name}Request;
-use crate::services::{cap_name}Service;
-
-pub async fn create_{module_name}(
-    State(service): State<{cap_name}Service>,
-    Json(payload): Json<Create{cap_name}Request>,
-) -> Result<(StatusCode, Json<crate::models::{cap_name}Item>), (StatusCode, String)> {{
-    match service.register_item(payload).await {{
-        Ok(item) => Ok((StatusCode::CREATED, Json(item))),
-        Err(err) => Err((StatusCode::BAD_REQUEST, err)),
-    }}
-}}
-
-pub async fn get_{module_name}(
-    State(service): State<{cap_name}Service>,
-    Path(id): Path<String>,
-) -> Result<Json<crate::models::{cap_name}Item>, StatusCode> {{
-    match service.get_item(&id).await {{
-        Some(item) => Ok(Json(item)),
-        None => Err(StatusCode::NOT_FOUND),
-    }}
-}}
-"""
-            (src_dir / "handlers.rs").write_text(handlers_rs.strip(), encoding="utf-8")
-            gen_files["handlers.rs"] = handlers_rs.strip()
-
-            lib_rs = """pub mod models;
-pub mod repository;
-pub mod services;
-pub mod handlers;
-"""
-            (src_dir / "lib.rs").write_text(lib_rs.strip(), encoding="utf-8")
-
-            test_rs = f"""#[cfg(test)]
-mod tests {{
-    use super::*;
-    use {module_name}::models::Create{cap_name}Request;
-    use {module_name}::repository::{cap_name}Repository;
-    use {module_name}::services::{cap_name}Service;
-
-    #[tokio::test]
-    async fn test_create_item() {{
-        let repo = {cap_name}Repository::new();
-        let service = {cap_name}Service::new(repo);
-        let req = Create{cap_name}Request {{
-            name: "Sample Item".to_string(),
-            status: Some("ACTIVE".to_string()),
-        }};
-        let res = service.register_item(req).await;
-        assert!(res.is_ok());
-        let item = res.unwrap();
-        assert_eq!(item.name, "Sample Item");
-    }}
-}}
-"""
-            (tests_dir / f"test_{module_name}.rs").write_text(test_rs.strip(), encoding="utf-8")
-            gen_files["test.rs"] = test_rs.strip()
-
-        elif target_stack == "golang":
-            # Go Clean Architecture (Gin + GORM)
-            mod_dir = output_clone_dir / module_name
-            mod_dir.mkdir(parents=True, exist_ok=True)
-
-            go_mod = f"""module {module_name}
-
-go 1.22
-"""
-            (mod_dir / "go.mod").write_text(go_mod.strip(), encoding="utf-8")
-            gen_files["go.mod"] = go_mod.strip()
-
-            entity_go = f"""package entity
-
-type {cap_name} struct {{
-    ID     string `json:"id" gorm:"primaryKey"`
-    Name   string `json:"name" binding:"required"`
-    Status string `json:"status"`
-}}
-"""
-            (mod_dir / "entity.go").write_text(entity_go.strip(), encoding="utf-8")
-            gen_files["entity.go"] = entity_go.strip()
-
-            service_go = f"""package service
-
-import (
-    "errors"
-    "{module_name}/entity"
-)
-
-type {cap_name}Service struct {{}}
-
-func New{cap_name}Service() *{cap_name}Service {{
-    return &{cap_name}Service{{}}
-}}
-
-func (s *{cap_name}Service) Create(item *entity.{cap_name}) (*entity.{cap_name}, error) {{
-    if item.Name == "" {{
-        return nil, errors.New("name is required")
-    }}
-    return item, nil
-}}
-"""
-            (mod_dir / "service.go").write_text(service_go.strip(), encoding="utf-8")
-            gen_files["service.go"] = service_go.strip()
-
-        else:
-            # Python Clean Architecture
-            mod_dir = output_clone_dir / module_name
-            tests_dir = mod_dir / "tests"
-            mod_dir.mkdir(parents=True, exist_ok=True)
-            tests_dir.mkdir(parents=True, exist_ok=True)
-            (mod_dir / "__init__.py").write_text("", encoding="utf-8")
-            (tests_dir / "__init__.py").write_text("", encoding="utf-8")
-
-            target_pkg = output_clone_dir.name
-            models_code = f"""from pydantic import BaseModel
-from typing import Optional
-
-class {cap_name}Item(BaseModel):
-    id: Optional[str] = None
-    name: str
-    status: str = "ACTIVE"
-"""
-            (mod_dir / "models.py").write_text(models_code.strip(), encoding="utf-8")
-            gen_files["models.py"] = models_code.strip()
-
-            repo_code = f"""import sqlite3
-from typing import Optional
-
-class {cap_name}Repository:
-    def __init__(self, conn: sqlite3.Connection):
-        self.conn = conn
-
-    def find_by_id(self, item_id: str) -> Optional[tuple]:
-        cursor = self.conn.cursor()
-        sql = "SELECT id, name, status FROM {module_name}_items WHERE id = ?"
-        cursor.execute(sql, (item_id,))
-        return cursor.fetchone()
-
-    def create(self, item_id: str, name: str, status: str = "ACTIVE") -> str:
-        cursor = self.conn.cursor()
-        sql = "INSERT INTO {module_name}_items (id, name, status) VALUES (?, ?, ?)"
-        cursor.execute(sql, (item_id, name, status))
-        self.conn.commit()
-        return item_id
-"""
-            (mod_dir / "repository.py").write_text(repo_code.strip(), encoding="utf-8")
-            gen_files["repository.py"] = repo_code.strip()
-
-            service_code = f"""from typing import Optional
-from .repository import {cap_name}Repository
-from .models import {cap_name}Item
-
-class {cap_name}Service:
-    def __init__(self, repo: {cap_name}Repository):
-        self.repo = repo
-
-    def register_item(self, item: {cap_name}Item) -> str:
-        if not item.name or len(item.name.strip()) == 0:
-            raise ValueError("Name cannot be empty")
-        return self.repo.create(item.id or "item-1", item.name, item.status)
-
-    def get_item(self, item_id: str) -> Optional[{cap_name}Item]:
-        row = self.repo.find_by_id(item_id)
-        if not row:
-            return None
-        return {cap_name}Item(id=row[0], name=row[1], status=row[2])
-"""
-            (mod_dir / "service.py").write_text(service_code.strip(), encoding="utf-8")
-            gen_files["service.py"] = service_code.strip()
-
-            if "-" in target_pkg:
-                imports_stmt = f"""import sys
-from pathlib import Path
-
-clone_root = Path(__file__).resolve().parents[2]
-if str(clone_root) not in sys.path:
-    sys.path.insert(0, str(clone_root))
-
-from {module_name}.models import {cap_name}Item
-from {module_name}.repository import {cap_name}Repository
-from {module_name}.service import {cap_name}Service"""
-            else:
-                imports_stmt = f"""from {target_pkg}.{module_name}.models import {cap_name}Item
-from {target_pkg}.{module_name}.repository import {cap_name}Repository
-from {target_pkg}.{module_name}.service import {cap_name}Service"""
-
-            test_code = f"""import pytest
-import sqlite3
-{imports_stmt}
-
-@pytest.fixture
-def db_conn():
-    conn = sqlite3.connect(":memory:")
-    cursor = conn.cursor()
-    cursor.execute("CREATE TABLE {module_name}_items (id TEXT PRIMARY KEY, name TEXT, status TEXT)")
-    conn.commit()
-    yield conn
-    conn.close()
-
-def test_service_workflow(db_conn):
-    repo = {cap_name}Repository(db_conn)
-    service = {cap_name}Service(repo)
-    item = {cap_name}Item(id="test-1", name="Item One")
-    created_id = service.register_item(item)
-    assert created_id == "test-1"
-    fetched = service.get_item("test-1")
-    assert fetched is not None
-    assert fetched.name == "Item One"
-
-def test_service_validation_error(db_conn):
-    repo = {cap_name}Repository(db_conn)
-    service = {cap_name}Service(repo)
-    with pytest.raises(ValueError):
-        service.register_item({cap_name}Item(name=""))
-"""
-            (tests_dir / f"test_{module_name}.py").write_text(test_code.strip(), encoding="utf-8")
-            gen_files["test.py"] = test_code.strip()
-
-        return gen_files

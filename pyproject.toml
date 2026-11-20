@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "zero-token-pipeline"
-version = "1.0.0"
-description = "3-Tier Cost-Efficient Codebase Analysis, Migration & Execution Pipeline using Tree-sitter, SQLGlot, Repomix Slicer, and Gemini CLI"
+name = "penta-autocli-workbench"
+version = "2.1.0"
+description = "Human-in-the-Loop Spec-Driven Module Modernization Workbench (Tree-sitter, SQLGlot, Bounded-Context DAG Gate, Pre-CI Gate)"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -20,8 +20,14 @@ dependencies = [
     "httpx>=0.28.0",
     "rich>=15.0.0",
     "pyyaml>=6.0.2",
+    "starlette>=0.41.0",
+    "sse-starlette>=2.1.0",
+    "uvicorn>=0.32.0",
+    "mcp>=1.2.0,<2",
+    "ruff>=0.8.0",
+    "ast-grep-cli>=0.30.0",
 ]
 
 [tool.pytest.ini_options]
-pythonpath = [".", "outputs"]
-testpaths = ["tests", "outputs"]
+pythonpath = ["."]
+testpaths = ["engine/tests"]

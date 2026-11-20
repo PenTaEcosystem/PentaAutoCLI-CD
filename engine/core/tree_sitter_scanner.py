@@ -5,15 +5,22 @@ Supports Python (.py) and JavaScript / TypeScript (.js, .jsx, .ts, .tsx).
 Runs 100% locally with 0% token consumption.
 """
 
-from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional
-from tree_sitter import Language, Parser
-import tree_sitter_python
+from pathlib import Path
+from typing import Any
+
 import tree_sitter_javascript
+import tree_sitter_python
+from tree_sitter import Language, Parser
+
+try:
+    from engine.core.source_text import read_source
+except ImportError:
+    from core.source_text import read_source
 
 
 import sys
+
 sys.setrecursionlimit(50000)
 
 # Initialize Languages and Parsers
@@ -25,6 +32,41 @@ SQL_KEYWORD_REGEX = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+# Legacy stacks common in Japanese enterprise systems: (language, function/method regex, class/program regex).
+# shortcut: line regexes only find names for slicing (the coding agent reads the full source);
+# upgrade to tree-sitter-java / tree-sitter-c-sharp grammars when call graphs or dead-code are needed there.
+_JAVA_FN = r"^\s*(?:(?:public|protected|private|static|final|synchronized|abstract|native)\s+)+[\w<>\[\],.? ]+?\s+(\w+)\s*\("
+_CS_FN = r"^\s*(?:(?:public|protected|private|internal|static|virtual|override|async|sealed|abstract|partial)\s+)+[\w<>\[\],.? ]+?\s+(\w+)\s*\("
+_VB_FN = r"^\s*(?:(?:Public|Private|Friend|Protected|Shared|Static|Overrides|Overridable)\s+)*(?:Sub|Function|Property\s+(?:Get|Let|Set))\s+(\w+)"
+_VB_CLS = r"^\s*(?:(?:Public|Private|Friend)\s+)?(?:Class|Module)\s+(\w+)"
+_COBOL_FN = r"^.{6} {1,4}([A-Z0-9][A-Z0-9-]*)(?:\s+SECTION)?\.\s*$"  # paragraph/section names in area A
+_PAS_FN = r"^\s*(?:class\s+)?(?:procedure|function|constructor|destructor)\s+([\w.]+)"
+_PLSQL_FN = r"\b(?:PROCEDURE|FUNCTION)\s+([\w.$#]+)"
+LEGACY_LANGUAGES = {
+    ".java": ("java", _JAVA_FN, r"\b(?:class|interface|enum)\s+(\w+)"),
+    ".jsp": ("jsp", _JAVA_FN, r"\b(?:class|interface)\s+(\w+)"),
+    ".cs": ("csharp", _CS_FN, r"\b(?:class|interface|struct|enum)\s+(\w+)"),
+    ".vb": ("vbnet", _VB_FN, _VB_CLS),
+    ".bas": ("vb6", _VB_FN, _VB_CLS),
+    ".cls": ("vb6", _VB_FN, _VB_CLS),
+    ".frm": ("vb6", _VB_FN, _VB_CLS),
+    ".asp": ("asp", _VB_FN, _VB_CLS),
+    ".cbl": ("cobol", _COBOL_FN, r"PROGRAM-ID\.\s*([\w-]+)"),
+    ".cob": ("cobol", _COBOL_FN, r"PROGRAM-ID\.\s*([\w-]+)"),
+    ".cpy": ("cobol", _COBOL_FN, r"PROGRAM-ID\.\s*([\w-]+)"),
+    ".pas": ("delphi", _PAS_FN, r"(\w+)\s*=\s*class\b"),
+    ".dpr": ("delphi", _PAS_FN, r"(\w+)\s*=\s*class\b"),
+    ".sql": ("plsql", _PLSQL_FN, r"\bPACKAGE\s+(?:BODY\s+)?([\w.$#]+)"),
+    ".pls": ("plsql", _PLSQL_FN, r"\bPACKAGE\s+(?:BODY\s+)?([\w.$#]+)"),
+    ".pkb": ("plsql", _PLSQL_FN, r"\bPACKAGE\s+(?:BODY\s+)?([\w.$#]+)"),
+    ".pks": ("plsql", _PLSQL_FN, r"\bPACKAGE\s+(?:BODY\s+)?([\w.$#]+)"),
+}
+_LEGACY_RE = {
+    ext: (lang, re.compile(fn, re.IGNORECASE), re.compile(cls, re.IGNORECASE))
+    for ext, (lang, fn, cls) in LEGACY_LANGUAGES.items()
+}
+SCANNED_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx", ".php", *LEGACY_LANGUAGES}
+
 IGNORED_DIR_NAMES = {
     "node_modules", ".git", "android", "ios", "dist", "build", ".venv",
     "venv", "__pycache__", ".pytest_cache", ".next", "storage", "coverage",
@@ -34,9 +76,9 @@ IGNORED_DIR_NAMES = {
 
 def _clean_string_literal(raw_bytes: bytes) -> str:
     raw = raw_bytes.decode("utf-8", errors="replace").strip()
-    if len(raw) >= 6 and (raw.startswith('"""') or raw.startswith("'''")):
+    if len(raw) >= 6 and (raw.startswith(('"""', "'''"))):
         return raw[3:-3].strip()
-    if len(raw) >= 2 and (raw.startswith('"') or raw.startswith("'") or raw.startswith("`")):
+    if len(raw) >= 2 and (raw.startswith(('"', "'", "`"))):
         return raw[1:-1].strip()
     return raw
 
@@ -46,10 +88,10 @@ class TreeSitterScanner:
         self.py_parser = Parser(PY_LANGUAGE)
         self.js_parser = Parser(JS_LANGUAGE)
 
-    def scan_file(self, file_path: Path) -> Dict[str, Any]:
+    def scan_file(self, file_path: Path) -> dict[str, Any]:
         """Scan a single Python, JS/TS, or PHP file and return structural metadata."""
         suffix = file_path.suffix.lower()
-        if suffix not in [".py", ".js", ".jsx", ".ts", ".tsx", ".php"]:
+        if suffix not in SCANNED_SUFFIXES:
             return {}
 
         # Skip minified, bundle, or gigantic files (> 500 KB)
@@ -57,11 +99,13 @@ class TreeSitterScanner:
             st = file_path.stat()
             if st.st_size > 500 * 1024 or ".min." in file_path.name or ".bundle." in file_path.name:
                 return {}
-            content_bytes = file_path.read_bytes()
-            content_str = content_bytes.decode("utf-8", errors="replace")
-        except Exception as e:
+            content_str = read_source(file_path)
+            content_bytes = content_str.encode("utf-8")  # tree-sitter offsets must match content_str
+        except OSError as e:  # read_source never raises on bad bytes (it falls back to errors="replace")
             return {"error": str(e), "path": str(file_path)}
 
+        if suffix in _LEGACY_RE:
+            return self._extract_legacy(content_str, file_path, *_LEGACY_RE[suffix])
         if suffix == ".py":
             tree = self.py_parser.parse(content_bytes)
             return self._extract_python(tree.root_node, content_bytes, content_str, file_path)
@@ -71,7 +115,45 @@ class TreeSitterScanner:
             tree = self.js_parser.parse(content_bytes)
             return self._extract_javascript(tree.root_node, content_bytes, content_str, file_path)
 
-    def _extract_php(self, content_str: str, file_path: Path) -> Dict[str, Any]:
+    def _extract_legacy(
+        self, content_str: str, file_path: Path, language: str, fn_re: "re.Pattern[str]", cls_re: "re.Pattern[str]"
+    ) -> dict[str, Any]:
+        """Name-level structure for legacy languages (same output shape as _extract_php)."""
+        imports: list[str] = []
+        classes: list[str] = []
+        functions: list[dict[str, Any]] = []
+        embedded_sql: list[dict[str, Any]] = []
+        seen = set()
+        for idx, line in enumerate(content_str.splitlines()):
+            line_strip = line.strip()
+            imp = re.match(r"(?:import|using)\s+(?:static\s+)?([\w.]+)\s*;", line_strip)
+            if imp:
+                imports.append(imp.group(1).split(".")[-1])
+            cls = cls_re.search(line)
+            if cls and cls.group(1) not in classes:
+                classes.append(cls.group(1))
+            fn = fn_re.search(line)
+            if fn and fn.group(1) not in seen and fn.group(1).lower() not in {"if", "for", "while", "switch", "catch", "return", "new"}:
+                seen.add(fn.group(1))
+                functions.append({
+                    "name": fn.group(1),
+                    "start_line": idx + 1,
+                    "end_line": idx + 1,
+                    "is_dead_candidate": False,
+                    "embedded_sqls": [],
+                })
+            if SQL_KEYWORD_REGEX.search(line_strip):
+                embedded_sql.append({"raw_sql": line_strip, "line": idx + 1})
+        return {
+            "path": str(file_path),
+            "language": language,
+            "imports": imports,
+            "classes": classes,
+            "functions": functions,
+            "embedded_sql": embedded_sql,
+        }
+
+    def _extract_php(self, content_str: str, file_path: Path) -> dict[str, Any]:
         """Extract PHP classes, functions/methods, imports, and embedded SQL."""
         imports = []
         classes = []
@@ -119,11 +201,11 @@ class TreeSitterScanner:
 
     def _extract_python(
         self, root_node, content_bytes: bytes, content_str: str, file_path: Path
-    ) -> Dict[str, Any]:
-        functions: List[Dict[str, Any]] = []
-        classes: List[Dict[str, Any]] = []
-        imports: List[str] = []
-        embedded_sql: List[Dict[str, Any]] = []
+    ) -> dict[str, Any]:
+        functions: list[dict[str, Any]] = []
+        classes: list[dict[str, Any]] = []
+        imports: list[str] = []
+        embedded_sql: list[dict[str, Any]] = []
 
         # Stack-based iterative traversal to guarantee 0% RecursionError on deeply nested trees
         stack = [(root_node, None)]
@@ -186,8 +268,7 @@ class TreeSitterScanner:
                                 "raw_query": cleaned,
                                 "function": name,
                             })
-                    for c in reversed(sub_node.children):
-                        sub_stack.append(c)
+                    sub_stack.extend(reversed(sub_node.children))
 
                 fn_info = {
                     "name": name,
@@ -195,9 +276,9 @@ class TreeSitterScanner:
                     "params": params,
                     "start_line": node.start_point[0] + 1,
                     "end_line": node.end_point[0] + 1,
-                    "calls": sorted(list(set(calls))),
+                    "calls": sorted(set(calls)),
                     "embedded_sqls": sqls_in_fn,
-                    "is_dead_candidate": name.startswith("unused_") or name.startswith("deprecated_") or "unused" in name.lower() or "old_" in name.lower()
+                    "is_dead_candidate": name.startswith(("unused_", "deprecated_")) or "unused" in name.lower() or "old_" in name.lower()
                 }
 
                 if current_class:
@@ -220,11 +301,11 @@ class TreeSitterScanner:
 
     def _extract_javascript(
         self, root_node, content_bytes: bytes, content_str: str, file_path: Path
-    ) -> Dict[str, Any]:
-        functions: List[Dict[str, Any]] = []
-        classes: List[Dict[str, Any]] = []
-        imports: List[str] = []
-        embedded_sql: List[Dict[str, Any]] = []
+    ) -> dict[str, Any]:
+        functions: list[dict[str, Any]] = []
+        classes: list[dict[str, Any]] = []
+        imports: list[str] = []
+        embedded_sql: list[dict[str, Any]] = []
 
         # Stack-based iterative traversal to guarantee 0% RecursionError
         stack = [(root_node, None)]
@@ -292,8 +373,7 @@ class TreeSitterScanner:
                                 "raw_query": cleaned,
                                 "function": fn_name,
                             })
-                    for c in reversed(sub_node.children):
-                        sub_stack.append(c)
+                    sub_stack.extend(reversed(sub_node.children))
 
                 fn_info = {
                     "name": fn_name,
@@ -301,9 +381,9 @@ class TreeSitterScanner:
                     "params": params,
                     "start_line": node.start_point[0] + 1,
                     "end_line": node.end_point[0] + 1,
-                    "calls": sorted(list(set(calls))),
+                    "calls": sorted(set(calls)),
                     "embedded_sqls": sqls_in_fn,
-                    "is_dead_candidate": fn_name.startswith("unused_") or fn_name.startswith("deprecated_") or "unused" in fn_name.lower() or "old_" in fn_name.lower()
+                    "is_dead_candidate": fn_name.startswith(("unused_", "deprecated_")) or "unused" in fn_name.lower() or "old_" in fn_name.lower()
                 }
 
                 if current_class:
@@ -332,7 +412,7 @@ class TreeSitterScanner:
                             "end_line": node.end_point[0] + 1,
                             "calls": [],
                             "embedded_sqls": [],
-                            "is_dead_candidate": fn_name.startswith("unused_") or fn_name.startswith("deprecated_")
+                            "is_dead_candidate": fn_name.startswith(("unused_", "deprecated_"))
                         })
 
             elif node.type in ["string", "template_string"] and not current_class:
@@ -357,11 +437,11 @@ class TreeSitterScanner:
             "embedded_sql": embedded_sql,
         }
 
-    def scan_directory(self, root_dir: Path, max_files: int = 1200) -> List[Dict[str, Any]]:
+    def scan_directory(self, root_dir: Path, max_files: int = 1200) -> list[dict[str, Any]]:
         results = []
         count = 0
         for p in root_dir.rglob("*"):
-            if p.is_file() and p.suffix.lower() in [".py", ".js", ".jsx", ".ts", ".tsx", ".php"]:
+            if p.is_file() and p.suffix.lower() in SCANNED_SUFFIXES:
                 if any(ign in p.parts for ign in IGNORED_DIR_NAMES):
                     continue
                 info = self.scan_file(p)

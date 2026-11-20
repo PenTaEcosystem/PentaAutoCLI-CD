@@ -1,0 +1,8 @@
+or {
+  `eval($code)` as $call where {
+    register_diagnostic(span=$call, message="Production AI Gate: eval() is prohibited.", severity="error")
+  },
+  `new Function($args)` as $ctor where {
+    register_diagnostic(span=$ctor, message="Production AI Gate: new Function() is prohibited.", severity="error")
+  }
+}

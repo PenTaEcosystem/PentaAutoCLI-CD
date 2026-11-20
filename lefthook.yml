@@ -1,0 +1,28 @@
+pre-commit:
+  parallel: true
+  commands:
+    biome-gate:
+      glob: "*.{js,jsx,ts,tsx,json,jsonc,css,graphql}"
+      exclude:
+        - "gates/fixtures/**"
+      run: npx --no-install biome ci --colors=off --config-path gates/biome.production.json {staged_files}
+    python-ruff:
+      glob: "*.py"
+      exclude:
+        - "gates/fixtures/**"
+      run: ruff check {staged_files}
+    ast-guard:
+      glob: "*.py"
+      exclude:
+        - "gates/fixtures/**"
+      run: ast-grep scan --config sgconfig.yml {staged_files}
+    pre-ci-gate-staged:
+      run: python engine/hooks/pre_ci_gate.py --staged-only
+
+pre-push:
+  parallel: false
+  commands:
+    biome-root:
+      run: npx --no-install biome ci --colors=off .
+    pre-ci-full:
+      run: python engine/hooks/pre_ci_gate.py . --stack python

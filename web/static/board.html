@@ -1,0 +1,465 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spec Kanban — Human-in-the-Loop Code Modernization Workbench</title>
+<style>
+  :root { --bg:#0e0f12; --panel:#16171c; --card:#1c1d23; --line:#2b2c34; --text:#e8e8ec; --muted:#9b9ca6;
+          --accent:#3b82f6; --ok:#3fb27f; --warn:#e0a43a; --bad:#e5604d; --run:#a78bfa; --manual:#b48ce8; --gray:#8b8c96; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 system-ui,"Segoe UI","Noto Sans JP",sans-serif; }
+  button, select, input, textarea { font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:6px 10px; }
+  button { cursor:pointer; } button:hover:not(:disabled) { border-color:var(--muted); } button:disabled { opacity:.45; cursor:not-allowed; }
+  .primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  a { color:var(--muted); }
+  code { font-family:ui-monospace,Consolas,monospace; font-size:12px; word-break:break-all; }
+  .muted { color:var(--muted); font-size:12px; }
+  /* top bar */
+  header { display:flex; flex-wrap:wrap; gap:10px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); position:sticky; top:0; z-index:5; }
+  .crumb { display:flex; align-items:center; gap:6px; font-weight:600; }
+  .crumb span { color:var(--muted); font-weight:400; }
+  .grow { flex:1; }
+  #progress { height:3px; background:var(--line); }
+  #progress i { display:block; height:100%; width:0; background:var(--run); transition:width .4s; }
+  /* board */
+  .board { display:grid; grid-template-columns:repeat(7, minmax(150px,1fr)); gap:12px; padding:14px 16px 220px; overflow-x:auto; }
+  .col h2 { font-size:13px; font-weight:600; margin:0 0 10px; display:flex; align-items:center; gap:8px; }
+  .col h2 .n { color:var(--muted); font-weight:400; }
+  .dot { width:10px; height:10px; border-radius:50%; display:inline-block; flex:0 0 auto; }
+  .cards { display:flex; flex-direction:column; gap:8px; min-height:120px; background:#121318; border-radius:10px; padding:8px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 12px; text-align:left; width:100%; }
+  .card:hover { border-color:var(--muted); }
+  .card.sel { border-color:var(--accent); }
+  .card .top { display:flex; justify-content:space-between; gap:6px; color:var(--muted); font-size:11px; }
+  .card .name { font-weight:600; margin:4px 0; word-break:break-word; }
+  .card.running { border-color:var(--run); animation:pulse 1.6s ease-in-out infinite; }
+  .card .live { font-size:11px; color:var(--run); margin-top:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  @keyframes pulse { 50% { box-shadow:0 0 0 3px rgba(167,139,250,.25); } }
+  @media (prefers-reduced-motion: reduce) { .card.running { animation:none; } #progress i { transition:none; } }
+  .bar { height:5px; background:var(--line); border-radius:3px; overflow:hidden; margin:6px 0 4px; display:flex; }
+  .bar i { display:block; height:100%; }
+  .chip { display:inline-block; font-size:11px; padding:1px 7px; border-radius:10px; border:1px solid var(--line); margin:3px 4px 0 0; color:var(--muted); }
+  .chip.warn { border-color:var(--warn); color:var(--warn); } .chip.bad { border-color:var(--bad); color:var(--bad); }
+  /* drawer */
+  #drawer { position:fixed; top:0; right:0; bottom:0; width:min(560px,100%); background:var(--panel); border-left:1px solid var(--line);
+            transform:translateX(100%); transition:transform .25s; z-index:20; display:flex; flex-direction:column; }
+  #drawer.open { transform:none; }
+  #drawer .head { display:flex; align-items:center; gap:8px; padding:12px 16px; border-bottom:1px solid var(--line); }
+  #drawer .body { overflow:auto; padding:14px 16px 24px; flex:1; }
+  #drawer h3 { margin:0; font-size:17px; } #drawer h4 { margin:18px 0 8px; font-size:13px; color:var(--muted); font-weight:600; }
+  .props { display:grid; grid-template-columns:130px 1fr; gap:8px 12px; font-size:13px; }
+  .props dt { color:var(--muted); } .props dd { margin:0; word-break:break-word; }
+  .task { display:flex; gap:8px; padding:5px 0; border-bottom:1px dashed var(--line); }
+  .task .st { flex:0 0 70px; font-size:12px; font-weight:600; }
+  .st.done{color:var(--ok)} .st.todo{color:var(--muted)} .st.failed{color:var(--bad)} .st.manual{color:var(--manual)}
+  .q { margin:6px 0 12px; } .q textarea { width:100%; min-height:48px; margin-top:4px; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:8px; }
+  .msg { font-size:12px; margin-top:6px; } .msg.err { color:var(--bad); } .msg.ok { color:var(--ok); }
+  .loglines { font-family:ui-monospace,Consolas,monospace; font-size:12px; white-space:pre-wrap; word-break:break-word; }
+  .loglines div { padding:1px 0; border-bottom:1px solid #1d1e24; } .loglines .t { color:var(--muted); margin-right:6px; }
+  /* activity panel */
+  #activity { position:fixed; left:0; right:0; bottom:0; height:200px; background:var(--panel); border-top:1px solid var(--line); z-index:10; display:flex; flex-direction:column; }
+  #activity.min { height:38px; }
+  #activity .head { display:flex; align-items:center; gap:10px; padding:7px 16px; border-bottom:1px solid var(--line); }
+  #activity .loglines { overflow:auto; padding:6px 16px; flex:1; }
+  .live-dot { width:8px; height:8px; border-radius:50%; background:var(--gray); display:inline-block; }
+  .live-dot.on { background:var(--ok); }
+  /* modal */
+  #modal { position:fixed; inset:0; background:rgba(0,0,0,.55); z-index:30; display:none; align-items:flex-start; justify-content:center; overflow:auto; padding:40px 16px; }
+  #modal.open { display:flex; }
+  #modal .box { background:var(--panel); border:1px solid var(--line); border-radius:12px; width:min(760px,100%); padding:18px 20px; }
+  .list { display:flex; flex-direction:column; gap:6px; max-height:220px; overflow:auto; }
+  .opt { text-align:left; display:flex; justify-content:space-between; gap:8px; }
+  .opt.sel { border-color:var(--accent); background:#1a2233; }
+  .stacks { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:8px; }
+  .stats { display:flex; flex-wrap:wrap; gap:14px; margin:8px 0; }
+  .stats div b { display:block; font-size:18px; }
+  @media (max-width:900px) { .board { grid-template-columns:1fr; } #activity { height:160px; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="crumb"><b>Spec Kanban</b><span>· Human-in-the-Loop Modernization Workbench · Dự án ›</span><select id="project" aria-label="Dự án"></select></div>
+  <button id="newProject">＋ Dự án mới</button>
+  <button id="deleteProject" title="Xóa spec, phiên CLI và code đã sinh (mọi ngôn ngữ) của dự án này">🗑 Xóa dự án</button>
+  <label class="muted">Agent <select id="agents" aria-label="Agent viết code">
+    <option value="claude,agy">Claude → agy dự phòng</option>
+    <option value="agy,claude">agy → Claude dự phòng</option>
+    <option value="agy">Chỉ agy</option>
+    <option value="claude">Chỉ Claude</option>
+  </select></label>
+  <button id="runAll" class="primary" title="Chỉ build các module đã duyệt & sạch vòng DAG; module đã xong được giữ nguyên">▶ Build đã duyệt</button>
+  <span class="grow"></span>
+  <span class="muted" id="status" aria-live="polite"></span>
+</header>
+<div class="muted" style="padding:6px 16px;background:#121318;border-bottom:1px solid var(--line);font-size:12px">
+  Luồng vận hành: <b>1.</b> Tách Bounded Context (0 token, lọc vòng DAG) → <b>2.</b> Kỹ sư duyệt Spec + Ca test → <b>3.</b> AI viết code trong Git Worktree → <b>4.</b> Pre-CI Gate + Acceptance mới Merge
+</div>
+<div id="progress" aria-hidden="true"><i></i></div>
+<main><div class="board" id="board" aria-label="Bảng Kanban"></div></main>
+
+<aside id="drawer" role="dialog" aria-modal="false" aria-labelledby="drawerTitle">
+  <div class="head"><h3 id="drawerTitle"></h3><span class="grow"></span><button id="closeDrawer" aria-label="Đóng chi tiết">✕</button></div>
+  <div class="body" id="drawerBody"></div>
+</aside>
+
+<section id="activity" aria-label="Hoạt động trực tiếp">
+  <div class="head"><span class="live-dot" id="liveDot" aria-hidden="true"></span><b>Hoạt động</b>
+    <span class="muted" id="stageText"></span><span class="grow"></span>
+    <button id="toggleActivity" aria-expanded="true">Thu gọn</button></div>
+  <div class="loglines" id="log"></div>
+</section>
+
+<div id="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+  <div class="box">
+    <div class="row" style="margin:0"><h3 id="modalTitle" style="margin:0">Dự án mới</h3><span class="grow"></span><button id="closeModal" aria-label="Đóng">✕</button></div>
+    <h4 style="margin:14px 0 6px">1. Chọn hệ thống cũ trong <code>repos/</code></h4>
+    <div class="list" id="repoList"></div>
+    <div id="preview"></div>
+    <h4 style="margin:14px 0 6px">2. Chọn ngôn ngữ đích</h4>
+    <div class="stacks" id="stackList"></div>
+    <h4 style="margin:14px 0 6px">3. Thiết lập</h4>
+    <div class="row">
+      <label>Tên dự án <input id="newName" placeholder="vd: odoo" aria-label="Tên dự án"></label>
+      <label>Số module tối đa <input id="newMax" type="number" min="0" value="15" style="width:80px" aria-label="Số module tối đa"></label>
+    </div>
+    <div class="muted">Bước này AI chỉ <b>soạn spec</b> (đọc code, trích luật có trích dẫn). Chưa viết code nào cho tới khi kỹ sư duyệt spec trên bảng.</div>
+    <div class="row"><button id="startNew" class="primary">Bắt đầu soạn spec</button><span class="msg" id="modalMsg"></span></div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const COLORS = {backlog:"var(--gray)", draft:"var(--warn)", blocked:"#c2410c", approved:"var(--accent)", running:"var(--run)", needs_review:"var(--bad)", done:"var(--ok)"};
+const STATUS_LABEL = {done:"✔ xong", todo:"… chưa", failed:"✘ lỗi", manual:"? tay"};
+const STACKS = [
+  ["python", "Python", "Kiểm chứng đầy đủ (gate + test chấp nhận)"],
+  ["typescript", "TypeScript / Node", "Test chấp nhận qua cổng JSON"],
+  ["rust", "Rust (Axum)", "Đã chạy thật, khớp 24/24"],
+  ["golang", "Go (Gin)", "Test chấp nhận qua cổng JSON"],
+  ["laravel", "Laravel / PHP", "Cần cài php trên máy"],
+];
+let board = null, selected = null, busy = false, editing = null, lastMsg = null;
+const liveByModule = {};  // module -> latest agent/gate line (SSE)
+const modLog = {};        // module -> recent lines
+
+function storage(key, value) {
+  try { if (value === undefined) return localStorage.getItem(key); localStorage.setItem(key, value); } catch (e) { return null; }
+}
+async function api(url, body) {
+  const res = await fetch(url, body ? {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)} : {});
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || data.message || `HTTP ${res.status}`);
+  return data;
+}
+
+/* ---------- board ---------- */
+async function loadProjects(prefer) {
+  const {projects} = await api("/api/board/projects");
+  const sel = $("project");
+  sel.innerHTML = projects.map(p => `<option>${esc(p)}</option>`).join("") || "<option value=''>(chưa có dự án — bấm ＋ Dự án mới)</option>";
+  const want = prefer || storage("board.project");
+  if (want && projects.includes(want)) sel.value = want;
+  return projects;
+}
+
+async function refresh() {
+  const project = $("project").value;
+  if (!project || busy) return;
+  try {
+    board = await api(`/api/board?project=${encodeURIComponent(project)}`);
+    render();
+    $("status").textContent = (board.pipeline_running ? "● Pipeline đang chạy · " : "") + "cập nhật " + new Date().toLocaleTimeString();
+  } catch (e) { $("status").textContent = "Lỗi: " + e.message; }
+}
+
+function progress(card) {
+  const t = card.tasks || [], n = t.length || 1;
+  const part = (s, color) => `<i style="width:${100 * t.filter(x => x.status === s).length / n}%;background:${color}"></i>`;
+  return `<div class="bar" aria-hidden="true">${part("done","var(--ok)")}${part("failed","var(--bad)")}${part("manual","var(--manual)")}</div>`;
+}
+
+function render() {
+  $("runAll").disabled = board.pipeline_running;
+  $("board").innerHTML = board.columns.map(col => {
+    const cards = board.modules.filter(m => m.column === col.key);
+    return `<section class="col" aria-label="${esc(col.label)}">
+      <h2><span class="dot" style="background:${COLORS[col.key]}"></span>${esc(col.label)} <span class="n">${cards.length}</span></h2>
+      <div class="cards">${cards.map(c => `
+        <button class="card ${c.module === selected ? "sel" : ""} ${c.column === "running" ? "running" : ""}" data-m="${esc(c.module)}" aria-label="Module ${esc(c.module)}">
+          <div class="top"><span>${esc(c.stack || "—")}</span><span>${c.files} file</span></div>
+          <div class="name">${esc(c.module)}</div>
+          ${c.tasks ? progress(c) + `<div class="muted">${c.tasks_done}/${c.tasks.length} task xong</div>` : `<div class="muted">chưa lập spec</div>`}
+          ${(c.open_questions || []).length ? `<span class="chip warn">${c.open_questions.length} câu hỏi</span>` : ""}
+          ${c.changed_after_approval ? `<span class="chip warn">sửa sau duyệt</span>` : ""}
+          ${c.cycle_peers && c.cycle_peers.length ? `<span class="chip bad">⛔ vòng DAG: ${c.cycle_peers.slice(0, 3).map(esc).join(", ")}</span>` : ""}
+          ${(c.blocked_by || []).length ? `<span class="chip">chờ ${c.blocked_by.map(esc).join(", ")}</span>` : ""}
+          ${c.tasks_manual ? `<span class="chip">${c.tasks_manual} kiểm tay</span>` : ""}
+          ${c.extraction_error ? `<span class="chip bad">lỗi soạn spec</span>` : ""}
+          ${c.column === "running" && liveByModule[c.module] ? `<div class="live">${esc(liveByModule[c.module])}</div>` : ""}
+        </button>`).join("")}</div></section>`;
+  }).join("");
+  document.querySelectorAll(".card").forEach(el => el.onclick = () => openDrawer(el.dataset.m));
+  renderDrawer();
+}
+
+/* ---------- drawer (Salto-style detail) ---------- */
+function openDrawer(module) {
+  selected = module; lastMsg = null; editing = null;
+  $("drawer").classList.add("open");
+  render();
+  $("closeDrawer").focus();
+}
+function closeDrawer() { selected = null; editing = null; $("drawer").classList.remove("open"); render(); }
+
+function renderDrawer() {
+  const c = board && board.modules.find(m => m.module === selected);
+  if (!c) { $("drawer").classList.remove("open"); return; }
+  const d = $("drawerBody");
+  const same = d.dataset.module === c.module, drafts = {};
+  const focusedId = document.activeElement && d.contains(document.activeElement) ? document.activeElement.id : null;
+  if (same) d.querySelectorAll("textarea, input").forEach(el => { if (el.id) drafts[el.id] = el.type === "checkbox" ? el.checked : el.value; });
+  d.dataset.module = c.module;
+  drawDrawer(c, d);
+  for (const [id, v] of Object.entries(drafts)) { const el = $(id); if (el) { if (el.type === "checkbox") el.checked = v; else el.value = v; } }
+  if (focusedId && $(focusedId)) $(focusedId).focus();
+  if (lastMsg && lastMsg.module === c.module && $("msg")) { $("msg").textContent = lastMsg.text; $("msg").className = "msg " + (lastMsg.err ? "err" : "ok"); }
+}
+
+function drawDrawer(c, d) {
+  const label = board.columns.find(x => x.key === c.column).label;
+  $("drawerTitle").innerHTML = `<span class="dot" style="background:${COLORS[c.column]}"></span> <code>${esc(c.module)}</code>`;
+  const lb = c.last_build;
+  const logs = (modLog[c.module] || []).slice(-40);
+  if (!c.tasks) {
+    d.innerHTML = `<dl class="props"><dt>Trạng thái</dt><dd>${esc(label)}</dd><dt>File nguồn</dt><dd>${c.files}</dd></dl>
+      <p class="muted">Module chưa có spec (vượt giới hạn số module của lần chạy tự động).</p>
+      <div class="row"><button id="runOne" class="primary">↻ Soạn spec cho module này</button></div><div class="msg" id="msg"></div>`;
+    bindRun(c);
+    return;
+  }
+  d.innerHTML = `
+    <dl class="props">
+      <dt>Trạng thái</dt><dd>${esc(label)}${c.changed_after_approval ? " · <span style='color:var(--warn)'>sửa sau duyệt</span>" : ""}</dd>
+      <dt>Ngôn ngữ đích</dt><dd>${esc(c.stack)}</dd>
+      <dt>File nguồn</dt><dd>${c.files}</dd>
+      <dt>Phụ thuộc</dt><dd>${c.deps.length ? c.deps.map(esc).join(", ") : "không"}</dd>
+      <dt>Bounded Context</dt><dd>${c.cycle_peers && c.cycle_peers.length ? `<span style="color:var(--bad)">⛔ Dính vòng DAG với ${c.cycle_peers.map(esc).join(", ")}</span>` : `<span style="color:var(--ok)">✔ Sạch DAG (đủ điều kiện build)</span>`}</dd>
+      ${c.blocked_by.length ? `<dt>Bị chặn bởi</dt><dd>${c.blocked_by.map(esc).join(", ")}</dd>` : ""}
+      <dt>Duyệt bởi</dt><dd>${c.approval ? `${esc(c.approval.by)} · ${esc((c.approval.at || "").slice(0,16))}${c.approval.open_questions_at_approval ? ` · ${c.approval.open_questions_at_approval} câu hỏi để mở` : ""}` : "chưa duyệt"}</dd>
+      <dt>Build gần nhất</dt><dd>${lb ? `${esc(lb.status)} · agent ${esc(lb.agent || "-")}${lb.fresh ? "" : " · (từ spec cũ)"}<br><span class="muted">${esc(lb.summary || "")}</span>` : "chưa build"}</dd>
+      <dt>Task</dt><dd>${c.tasks_done}/${c.tasks.length} xong${c.tasks_manual ? ` · ${c.tasks_manual} cần kiểm tay` : ""}</dd>
+    </dl>
+    ${c.cycle_peers && c.cycle_peers.length ? `<div class="msg err">Bounded-Context Gate: module dính phụ thuộc vòng (${c.cycle_peers.map(esc).join(", ")}). Chỉ xuất Spec để kỹ sư tách interface hoặc gộp cụm; không build tự động ở Stage 4.</div>` : ""}
+    ${c.extraction_error ? `<div class="msg err">AI chưa soạn được spec: ${esc(c.extraction_error.slice(0, 300))}</div>` : ""}
+    <h4>Thao tác</h4>
+    <div class="row">
+      ${c.column === "draft" ? `<input id="approver" placeholder="Tên người duyệt" aria-label="Tên người duyệt" value="${esc(storage("board.approver") || "")}">
+        <label class="muted"><input type="checkbox" id="force"> duyệt dù còn câu hỏi</label><button id="approve" class="primary">✔ Duyệt spec</button>` : ""}
+      ${["approved","needs_review","done"].includes(c.column) ? `<button id="runOne">↻ Chạy lại module</button>` : ""}
+      ${c.column === "draft" && !c.rules_extracted ? `<button id="runOne">↻ Soạn lại spec bằng AI</button>` : ""}
+      ${c.column === "needs_review" ? `<button id="revert">⟲ Hoàn tác worktree</button>` : ""}
+    </div>
+    <div class="msg" id="msg"></div>
+    ${logs.length ? `<h4>Hoạt động của module (trực tiếp)</h4><div class="loglines">${logs.map(l => `<div><span class="t">${esc(l.t)}</span>${esc(l.text)}</div>`).join("")}</div>` : ""}
+    <h4>Task (tự đóng khi test chấp nhận từ spec PASS)</h4>
+    ${c.tasks.map(t => `<div class="task"><span class="st ${t.status}">${STATUS_LABEL[t.status]}</span>
+       <span><code>${esc(t.id)}</code> ${esc(t.title)} ${t.cases.length ? `<span class="muted">[${t.cases.map(esc).join(", ")}]</span>` : t.status === "manual" ? `<span class="muted">— không có ví dụ, kỹ sư kiểm</span>` : ""}</span></div>`).join("")}
+    ${c.open_questions.length ? `<h4>Câu hỏi mở (trả lời = quyết định bắt buộc AI theo)</h4>` + c.open_questions.map(q => `
+       <div class="q"><div>#${q.n}. ${esc(q.question)}</div>
+       <textarea id="ans-${q.n}" aria-label="Trả lời câu hỏi ${q.n}"></textarea>
+       <div class="row"><button data-q="${q.n}">Lưu trả lời #${q.n}</button></div></div>`).join("") : ""}
+    ${c.decisions.length ? `<h4>Quyết định đã ghi</h4>` + c.decisions.map(q => `<div class="q"><div class="muted">#${q.n}. ${esc(q.question)}</div><div><b>→ ${esc(q.answer)}</b></div></div>`).join("") : ""}
+    <h4>Chỉnh spec (luật, ví dụ, interface, plan)</h4>
+    ${editing === c.module ? `
+      <div class="muted">Sửa trực tiếp ${esc(c.module)}.spec.json. Lưu xong phải duyệt lại trước khi build.</div>
+      <textarea id="specjson" aria-label="Spec JSON" spellcheck="false" style="width:100%;min-height:320px;font-family:ui-monospace,Consolas,monospace;font-size:12px"></textarea>
+      <div class="row"><button id="saveSpec" class="primary">Lưu spec</button><button id="cancelSpec">Huỷ</button></div>`
+    : `<div class="row"><button id="editSpec">✎ Sửa spec</button></div>`}`;
+  d.querySelectorAll("button[data-q]").forEach(b => b.onclick = () => act(() => api("/api/specs/answer",
+    {project: board.project, module: c.module, number: +b.dataset.q, text: $("ans-" + b.dataset.q).value}), "Đã lưu quyết định."));
+  if ($("approve")) $("approve").onclick = () => {
+    const by = $("approver").value.trim();
+    if (!by) return say("Nhập tên người duyệt trước.", true);
+    storage("board.approver", by);
+    act(() => api("/api/specs/approve", {project: board.project, module: c.module, approved_by: by, force: $("force").checked}), "Đã duyệt.");
+  };
+  if ($("editSpec")) $("editSpec").onclick = async () => {
+    try {
+      const spec = await api(`/api/specs/json?project=${encodeURIComponent(board.project)}&module=${encodeURIComponent(c.module)}`);
+      editing = c.module; drawDrawer(c, d); $("specjson").value = JSON.stringify(spec, null, 2);
+    } catch (e) { say(e.message, true); }
+  };
+  if ($("cancelSpec")) $("cancelSpec").onclick = () => { editing = null; drawDrawer(c, d); };
+  if ($("saveSpec")) $("saveSpec").onclick = () => {
+    const text = $("specjson").value;
+    try { JSON.parse(text); } catch (e) { return say("JSON không hợp lệ: " + e.message, true); }
+    act(async () => { await api("/api/specs", {rel_path: `${board.project}/modules/${c.module}.spec.json`, content: text}); editing = null; },
+        "Đã lưu spec. Cần duyệt lại trước khi build.");
+  };
+  if ($("revert")) $("revert").onclick = () => confirm(`Xoá worktree và nhánh tạm của ${c.module}? (main không bị ảnh hưởng)`) &&
+    act(() => api("/api/modules/revert", {project: board.project, module: c.module}), "Đã hoàn tác.");
+  bindRun(c);
+}
+
+function bindRun(c) {
+  if (!$("runOne")) return;
+  $("runOne").disabled = board.pipeline_running;
+  $("runOne").onclick = () => act(() => startPipeline(board.project, c.module, true, c.stack), "Đã bắt đầu chạy " + c.module + ".");
+}
+function startPipeline(project, module, forceLive, stack, maxModules) {
+  stack = stack || (board && (board.modules.find(m => m.stack) || {}).stack) || "python";
+  return api("/api/pipeline/start", {repo_source: `repos/${project}`, project_name: project, target_stack: stack,
+    target_module: module || undefined, force_live_cli: forceLive, agents: $("agents").value.split(","),
+    max_modules: maxModules ?? 15});
+}
+function say(text, err) {
+  lastMsg = {text, err, module: selected};
+  const m = $("msg"); if (m) { m.textContent = text; m.className = "msg " + (err ? "err" : "ok"); }
+}
+async function act(fn, okText) {
+  busy = true;
+  try { await fn(); busy = false; await refresh(); say(okText); }
+  catch (e) { busy = false; say(e.message, true); }
+}
+
+/* ---------- live activity (SSE) ---------- */
+const MAX_LOG = 300;
+function addLog(text, module) {
+  const t = new Date().toLocaleTimeString();
+  const box = $("log");
+  const line = document.createElement("div");
+  line.innerHTML = `<span class="t">${esc(t)}</span>${module ? `<b>${esc(module)}</b> ` : ""}${esc(text)}`;
+  const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+  box.appendChild(line);
+  while (box.children.length > MAX_LOG) box.removeChild(box.firstChild);
+  if (atBottom) box.scrollTop = box.scrollHeight;
+  if (module) { (modLog[module] = modLog[module] || []).push({t, text}); if (modLog[module].length > 200) modLog[module].shift(); }
+}
+function connectStream() {
+  const es = new EventSource("/api/pipeline/stream");
+  es.onopen = () => $("liveDot").classList.add("on");
+  es.onerror = () => $("liveDot").classList.remove("on");
+  es.addEventListener("pipeline_event", (ev) => {
+    let e; try { e = JSON.parse(ev.data); } catch (_) { return; }
+    const data = e.data || {};
+    if (e.channel === "cli_reasoning" && data.module) {
+      liveByModule[data.module] = data.line;
+      addLog(data.line, data.module);
+    } else if (["stage", "system", "speckit", "pytest"].includes(e.channel)) {
+      addLog(e.text);
+      if (e.channel === "stage") {
+        $("stageText").textContent = e.text;
+        if (typeof data.percent === "number") $("progress").firstElementChild.style.width = data.percent + "%";
+      }
+    }
+  });
+}
+
+/* ---------- new project: pick repo -> preview split -> pick stack ---------- */
+let pick = {repo: null, stack: "python"};
+async function openModal() {
+  $("modal").classList.add("open");
+  $("modalMsg").textContent = ""; $("preview").innerHTML = "";
+  $("stackList").innerHTML = STACKS.map(([k, name, note]) =>
+    `<button class="opt ${pick.stack === k ? "sel" : ""}" data-stack="${k}" aria-pressed="${pick.stack === k}"><span><b>${esc(name)}</b><br><span class="muted">${esc(note)}</span></span></button>`).join("");
+  $("stackList").querySelectorAll("[data-stack]").forEach(b => b.onclick = () => { pick.stack = b.dataset.stack; openModal(); });
+  try {
+    const {repos} = await api("/api/repos");
+    $("repoList").innerHTML = repos.map(r =>
+      `<button class="opt ${pick.repo === r.path ? "sel" : ""}" data-repo="${esc(r.path)}"><span><code>${esc(r.path)}</code></span><span class="muted">${r.files} file</span></button>`).join("")
+      || `<div class="muted">Chưa có repo nào trong repos/. Clone hoặc chép hệ thống cũ vào repos/&lt;tên&gt;/ trước.</div>`;
+    $("repoList").querySelectorAll("[data-repo]").forEach(b => b.onclick = () => chooseRepo(b.dataset.repo));
+    if (pick.repo) showPreview(pick.repo);
+  } catch (e) { $("modalMsg").textContent = e.message; }
+  $("closeModal").focus();
+}
+function closeModal() { $("modal").classList.remove("open"); $("newProject").focus(); }
+async function chooseRepo(path) {
+  pick.repo = path;
+  $("newName").value = path.split("/").pop();
+  $("repoList").querySelectorAll("[data-repo]").forEach(b => b.classList.toggle("sel", b.dataset.repo === path));
+  showPreview(path);
+}
+async function showPreview(path) {
+  $("preview").innerHTML = `<p class="muted">Đang phân tích cách chia module (0 token)…</p>`;
+  try {
+    const r = await api(`/api/split?repo=${encodeURIComponent(path)}`);
+    const skipped = Object.values(r.skipped).reduce((a, b) => a + b, 0);
+    const unscanned = Object.entries(r.unscanned_by_type).slice(0, 6).map(([k, v]) => `${esc(k)} ${v}`).join(" · ");
+    const cleanCnt = (r.dag_clean_modules || []).length;
+    const cycleHtml = (r.cycle_groups || []).length
+      ? `<div class="msg err">⛔ Phát hiện ${r.cycle_groups.length} cụm phụ thuộc vòng (${r.cycle_groups.map(g => g.map(esc).join(" ↔ ")).join("; ")}). Bounded-Context Gate sẽ giữ các module này ở bước Spec cho tới khi tách interface hoặc gộp cụm.</div>`
+      : `<div class="msg ok">✔ Sạch vòng phụ thuộc (DAG) — toàn bộ ${r.modules.length} module đủ điều kiện chạy Stage 4 sau khi duyệt spec.</div>`;
+    $("preview").innerHTML = `<div class="stats">
+        <div><b>${r.modules.length}</b><span class="muted">module</span></div>
+        <div><b>${cleanCnt}/${r.modules.length}</b><span class="muted">sạch DAG</span></div>
+        <div><b>${r.files_in_modules}</b><span class="muted">file vào module</span></div>
+        <div><b>${skipped}</b><span class="muted">bỏ qua (test, JS, demo…)</span></div>
+        <div><b>${r.tables}</b><span class="muted">bảng dữ liệu</span></div>
+        <div><b>${r.extraction_calls_total}</b><span class="muted">lần gọi AI để soạn spec</span></div></div>
+      ${cycleHtml}
+      <div class="muted">Không quét (cần xem tay): ${unscanned || "không có"}${r.mixed_modules.length ? ` · ⚠ ${r.mixed_modules.length} module trộn đơn vị` : ""}</div>
+      <div class="muted">Module lớn nhất: ${r.modules.slice().sort((a, b) => b.files - a.files).slice(0, 5).map(m => `${esc(m.module)} (${m.files} file)`).join(", ")}</div>`;
+  } catch (e) { $("preview").innerHTML = `<div class="msg err">${esc(e.message)}</div>`; }
+}
+async function startNew() {
+  const name = $("newName").value.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+  if (!pick.repo) return ($("modalMsg").textContent = "Chọn một repo trước.");
+  if (!name) return ($("modalMsg").textContent = "Nhập tên dự án.");
+  try {
+    await api("/api/pipeline/start", {repo_source: pick.repo, project_name: name, target_stack: pick.stack, force_live_cli: false,
+      agents: $("agents").value.split(","), max_modules: Math.max(0, +$("newMax").value || 0)});
+    closeModal();
+    addLog(`Bắt đầu soạn spec cho dự án ${name} (${pick.stack})`);
+    for (let i = 0; i < 30; i++) {  // the project folder appears once Stage 0-1 has run
+      const projects = await loadProjects(name);
+      if (projects.includes(name)) { storage("board.project", name); break; }
+      await new Promise(r => setTimeout(r, 2000));
+    }
+    refresh();
+  } catch (e) { $("modalMsg").textContent = e.message; }
+}
+
+/* ---------- wiring ---------- */
+$("project").onchange = () => { storage("board.project", $("project").value); closeDrawer(); refresh(); };
+if (storage("board.agents")) $("agents").value = storage("board.agents");
+$("agents").onchange = () => storage("board.agents", $("agents").value);
+$("runAll").onclick = () => act(() => startPipeline(board.project, null, false), "Đã bắt đầu chạy pipeline.");
+$("closeDrawer").onclick = closeDrawer;
+$("newProject").onclick = openModal;
+$("deleteProject").onclick = async () => {
+  const project = $("project").value;
+  if (!project) return;
+  const typed = prompt(`Xóa toàn bộ dự án "${project}": spec, quyết định của kỹ sư, phiên CLI và code đã sinh (mọi ngôn ngữ). Không hoàn tác được.\n\nGõ lại tên dự án để xác nhận:`);
+  if (typed === null) return;
+  if (typed.trim() !== project) { alert("Tên không khớp, chưa xóa gì."); return; }
+  const deleteRepo = confirm(`Xóa luôn mã nguồn gốc repos/${project}/?\n(OK = xóa, Cancel = giữ lại để tạo dự án mới)`);
+  try {
+    const r = await api("/api/projects/delete", {project, confirm: typed.trim(), delete_repo: deleteRepo});
+    addLog("🗑 Đã xóa: " + r.deleted.join(", "));
+    closeDrawer();
+    storage("board.project", "");
+    await loadProjects();
+    if ($("project").value) refresh(); else { board = null; $("board").innerHTML = ""; }
+  } catch (e) { alert("Không xóa được: " + e.message); }
+};
+$("closeModal").onclick = closeModal;
+$("startNew").onclick = startNew;
+$("toggleActivity").onclick = () => {
+  const min = $("activity").classList.toggle("min");
+  $("toggleActivity").textContent = min ? "Mở rộng" : "Thu gọn";
+  $("toggleActivity").setAttribute("aria-expanded", String(!min));
+};
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if ($("modal").classList.contains("open")) closeModal(); else if (selected) closeDrawer();
+});
+loadProjects().then(refresh);
+connectStream();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

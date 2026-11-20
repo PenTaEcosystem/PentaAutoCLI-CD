@@ -1,43 +1,42 @@
 """
-Web & API Server for Autonomous Multi-CLI Pipeline Explorer.
+Web & API Server for the Human-in-the-Loop Spec-Driven Module Modernization Workbench.
 Provides:
-- Real-time SSE streaming of Stage progression & Multi-CLI AI blocks
-- Drag & Drop / Folder Upload ingestion (/api/repos/upload)
-- Native macOS Finder folder picker (/api/repos/browse-mac)
-- Per-CLI Block reasoning & code inspector (/api/cli-sessions)
-- Spec Kit editor API (/api/specs)
+- Spec Kanban Board (/, /board) with Bounded-Context DAG cycle gating
+- Real-time SSE streaming of Stage progression, worktree builds & Pre-CI Gate diagnostics
+- 0-token repo split & bounded-context pre-flight (/api/split)
+- Spec Kit JSON editor, Q&A decisions & human approval gates (/api/specs*)
 """
 
 import asyncio
 import json
 import os
 import re
-import sys
 import shutil
+import sys
 from pathlib import Path
-from typing import Dict, Any, List
+from typing import Any
 
 WORKSPACE_DIR = Path(__file__).resolve().parent.parent
 if str(WORKSPACE_DIR) not in sys.path:
     sys.path.insert(0, str(WORKSPACE_DIR))
 
+from sse_starlette.sse import EventSourceResponse
 from starlette.applications import Starlette
 from starlette.responses import HTMLResponse, JSONResponse
-from starlette.routing import Route, Mount
+from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
-from sse_starlette.sse import EventSourceResponse
 
-from engine.pipeline_runner import AsyncPipelineRunner, find_agy_cli
+from engine.pipeline_runner import AGENT_MODEL, AsyncPipelineRunner, find_agy_cli
 
 STATIC_DIR = WORKSPACE_DIR / "web" / "static"
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
-event_subscribers: List[asyncio.Queue] = []
-recent_events: List[Dict[str, Any]] = []
+event_subscribers: list[asyncio.Queue] = []
+recent_events: list[dict[str, Any]] = []
 pipeline_running = False
 
 
-async def broadcast_event(channel: str, text: str, data: Dict[str, Any] = None):
+async def broadcast_event(channel: str, text: str, data: dict[str, Any] | None = None):
     payload = {
         "channel": channel,
         "text": text,
@@ -51,7 +50,7 @@ async def broadcast_event(channel: str, text: str, data: Dict[str, Any] = None):
     for q in event_subscribers:
         try:
             await q.put(payload)
-        except Exception:
+        except Exception:  # noqa: BLE001 — a subscriber that cannot take events is dropped, whatever the cause
             dead_queues.append(q)
     for dq in dead_queues:
         if dq in event_subscribers:
@@ -63,12 +62,14 @@ async def sse_event_stream(request):
     client_queue = asyncio.Queue()
     event_subscribers.append(client_queue)
 
-    # Send initial handshake
+    # Send initial handshake, then replay recent events so a page opened mid-run still shows the flow.
     await client_queue.put({
         "channel": "system",
-        "text": "🔌 Đã kết nối SSE trực tiếp với Multi-CLI Engine (Google Pro)!",
-        "data": {"connected": True}
+        "text": "🔌 Đã kết nối SSE trực tiếp với Multi-CLI Engine!",
+        "data": {"connected": True, "replay": len(recent_events[-100:])}
     })
+    for past in recent_events[-100:]:
+        await client_queue.put({**past, "data": {**(past.get("data") or {}), "replayed": True}})
 
     async def event_generator():
         try:
@@ -81,7 +82,7 @@ async def sse_event_stream(request):
                         "event": "pipeline_event",
                         "data": json.dumps(event_data, ensure_ascii=False)
                     }
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     yield {
                         "event": "ping",
                         "data": "{}"
@@ -94,14 +95,14 @@ async def sse_event_stream(request):
 
 
 async def api_start_pipeline(request):
-    """Trigger the autonomous Multi-CLI pipeline."""
+    """Trigger Stage 0-3 spec extraction or resume Stage 4-6 builds for approved DAG-clean modules."""
     global pipeline_running
     if pipeline_running:
         return JSONResponse({"status": "busy", "message": "Pipeline đang chạy, vui lòng đợi giây lát..."}, status_code=400)
 
     try:
         body = await request.json()
-    except Exception:
+    except ValueError:  # empty or non-JSON body
         body = {}
 
     repo_source = body.get("repo_source", "repos/pentamarket").strip() or "repos/pentamarket"
@@ -113,6 +114,13 @@ async def api_start_pipeline(request):
     custom_instructions = body.get("custom_instructions", "").strip()
     # Default force_live=True: Always execute real AI CLI (Google Pro agy) without mock/simulation
     force_live = bool(body.get("force_live_cli", True))
+    try:
+        max_modules = int(body.get("max_modules", 15))
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "max_modules must be an integer (0 = all)"}, status_code=400)
+    agents = body.get("agents")  # e.g. ["agy"] or ["agy", "claude"]: which coding agents, in which order
+    if agents is not None and (not isinstance(agents, list) or not agents or not set(agents) <= {"claude", "agy"}):
+        return JSONResponse({"error": 'agents must be a non-empty list of "claude" / "agy"'}, status_code=400)
 
     pipeline_running = True
     recent_events.clear()
@@ -121,6 +129,8 @@ async def api_start_pipeline(request):
         global pipeline_running
         try:
             runner = AsyncPipelineRunner(workspace_root=WORKSPACE_DIR)
+            if agents:
+                runner.prefer_agents(agents)
             event_queue = asyncio.Queue()
 
             async def forward_events():
@@ -138,13 +148,14 @@ async def api_start_pipeline(request):
                 use_cached_cli_if_available=not force_live,
                 target_stack=target_stack,
                 custom_instructions=custom_instructions,
-                target_module=target_module
+                target_module=target_module,
+                max_modules=max_modules,
             )
             await event_queue.put(None)
             await forward_task
-        except Exception as e:
-            await broadcast_event("system", f"❌ Lỗi thực thi pipeline: {str(e)}")
-            await broadcast_event("stage", f"Lỗi: {str(e)}", {"status": "error"})
+        except Exception as e:  # noqa: BLE001 — background task boundary: report every failure to the board
+            await broadcast_event("system", f"❌ Lỗi thực thi pipeline: {e!s}")
+            await broadcast_event("stage", f"Lỗi: {e!s}", {"status": "error"})
         finally:
             pipeline_running = False
 
@@ -152,7 +163,7 @@ async def api_start_pipeline(request):
     return JSONResponse({
         "status": "started",
         "repo_source": repo_source,
-        "message": f"Đã kích hoạt Multi-CLI Pipeline cho '{repo_source}'!"
+        "message": f"Đã kích hoạt Modernization Workbench cho '{repo_source}'!"
     })
 
 
@@ -160,7 +171,7 @@ async def api_finalize_pipeline(request):
     """Trigger the Production Finalizer to build database migrations, seeders, configs, and runnable package."""
     try:
         body = await request.json()
-    except Exception:
+    except ValueError:  # empty or non-JSON body
         body = {}
 
     project_name = body.get("project_name", "pentaschool").strip()
@@ -230,7 +241,7 @@ async def api_upload_repo(request):
             "files_saved": saved_count,
             "message": f"Đã nạp thành công repo '{clean_name}' ({saved_count} files) vào repos/{clean_name}/!"
         })
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — HTTP boundary: any failure becomes a JSON 500
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
@@ -243,7 +254,7 @@ async def api_browse_mac_folder(request):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
         )
-        stdout, stderr = await proc.communicate()
+        stdout, _stderr = await proc.communicate()
         if proc.returncode != 0:
             return JSONResponse({"status": "cancelled"})
         chosen_path = stdout.decode("utf-8", errors="replace").strip().rstrip("/")
@@ -255,7 +266,7 @@ async def api_browse_mac_folder(request):
             "project_name": clean_name,
             "output_clone": f"{clean_name}_clone"
         })
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — HTTP boundary: any failure becomes a JSON 500
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
@@ -297,7 +308,7 @@ async def api_get_cli_sessions(request):
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
                 sessions.append(data)
-            except Exception:
+            except (OSError, ValueError):  # unreadable or half-written session file: skip it
                 pass
 
     # Sort by index
@@ -334,7 +345,7 @@ async def api_execute_cli(request):
             "returncode": proc.returncode,
             "output": output
         })
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — HTTP boundary: any failure becomes a JSON 500
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
@@ -357,10 +368,10 @@ async def api_get_repos(request):
                     addons_list = sorted([d.name.lower() for d in (p / "src" / "app" / "Modules").iterdir() if d.is_dir() and not d.name.startswith(".")])
                 elif (p / "specs").exists() and (p / "specs").is_dir():
                     # Spec-Driven modules (e.g. salto-ai-api-develop)
-                    addons_list = sorted(list(set([
+                    addons_list = sorted({
                         re.sub(r"^[0-9]+-[0-9]+-", "", d.name).replace("-", "_").lower()
                         for d in (p / "specs").iterdir() if d.is_dir() and not d.name.startswith(".")
-                    ])))
+                    })
 
                 available_repos.append({
                     "name": p.name,
@@ -407,7 +418,7 @@ async def api_delete_output(request):
     """Safely delete a specific output directory or all outputs, with optional cache clearing."""
     try:
         body = await request.json()
-    except Exception:
+    except ValueError:  # empty or non-JSON body
         body = {}
 
     target = str(body.get("target", "")).strip()
@@ -477,7 +488,7 @@ async def api_delete_repo(request):
     """Safely delete a repository from repos/, with optional associated specs and outputs."""
     try:
         body = await request.json()
-    except Exception:
+    except ValueError:  # empty or non-JSON body
         body = {}
 
     repo_name = str(body.get("repo_name", "")).strip()
@@ -527,55 +538,6 @@ async def api_delete_repo(request):
     })
 
 
-def _inject_structured_business_spec(
-    existing_md: str,
-    module_name: str,
-    domain_fields: List[str],
-    business_rules: List[str],
-    custom_functions: List[str],
-) -> str:
-    content = existing_md
-    if "<!-- USER_CUSTOMIZED_SPEC: true -->" not in content:
-        content = "<!-- USER_CUSTOMIZED_SPEC: true -->\n" + content
-
-    fields_block = (
-        "### A. Trường Dữ Liệu Thực Thể (Domain Entity Fields)\n"
-        + "\n".join(f"- `{f}`: Trường dữ liệu lõi của module {module_name}." for f in domain_fields)
-    )
-    if "### A. Trường Dữ Liệu Thực Thể" in content:
-        content = re.sub(
-            r"### A\. Trường Dữ Liệu Thực Thể.*?(?=### B\.|$)",
-            fields_block + "\n\n",
-            content,
-            flags=re.DOTALL,
-        )
-    else:
-        content += f"\n\n## 4. Đặc Tả Nghiệp Vụ Tùy Chỉnh (Custom Business Rules)\n{fields_block}\n"
-
-    rules_lines = []
-    for idx, r in enumerate(business_rules, 1):
-        clean_r = r.strip()
-        if not clean_r.startswith("**RULE-") and not clean_r.startswith("RULE-"):
-            clean_r = f"**RULE-{idx:02d}:** {clean_r}"
-        rules_lines.append(f"- {clean_r}")
-
-    rules_block = "### B. Quy Tắc & Ràng Buộc Nghiệp Vụ (Business Rules & Invariants)\n" + (
-        "\n".join(rules_lines) if rules_lines else "- **RULE-01:** Quy tắc mặc định."
-    )
-
-    if "### B. Quy Tắc & Ràng Buộc Nghiệp Vụ" in content:
-        content = re.sub(
-            r"### B\. Quy Tắc & Ràng Buộc Nghiệp Vụ.*?(?=### C\.|$)",
-            rules_block + "\n\n",
-            content,
-            flags=re.DOTALL,
-        )
-    else:
-        content += f"\n{rules_block}\n"
-
-    return content
-
-
 async def api_specs(request):
     """Get or update Spec Kit contents (supports raw markdown and structured studio mode)."""
     from engine.pipeline_runner import parse_spec_metadata
@@ -612,7 +574,7 @@ async def api_specs(request):
                 try:
                     gdata = json.loads(graph_file.read_text(encoding="utf-8"))
                     mod_info = gdata.get("modules", {}).get(module_filter, {})
-                except Exception:
+                except (OSError, ValueError, AttributeError):  # missing/corrupt graph: keep mod_info default
                     pass
             spec_text = mod_spec_file.read_text(encoding="utf-8", errors="replace") if mod_spec_file.exists() else ""
             meta = parse_spec_metadata(spec_text, mod_info)
@@ -635,37 +597,40 @@ async def api_specs(request):
 
         if mode == "structured":
             project = re.sub(r"(_clone|_laravel|_ts|_refactored)$", "", body.get("project", "pentamarket").strip().lower())
-            module_name = body.get("module", "app").strip().lower()
+            project = re.sub(r"[^a-z0-9_-]", "_", project)  # no path segments from request data
+            module_name = re.sub(r"[^a-z0-9_-]", "_", body.get("module", "app").strip().lower())
             domain_fields = body.get("domain_fields", ["id", "name", "status"])
             business_rules = body.get("business_rules", [])
             custom_functions = body.get("domain_functions", [])
 
-            target = specs_dir / project / "modules" / f"spec_{module_name}.md"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            existing_md = target.read_text(encoding="utf-8", errors="replace") if target.exists() else f"# Migration Spec: Module `{module_name}`"
-
-            updated_md = _inject_structured_business_spec(
-                existing_md=existing_md,
-                module_name=module_name,
-                domain_fields=domain_fields,
-                business_rules=business_rules,
-                custom_functions=custom_functions,
+            # Structured edits go into the JSON spec (single source of truth); the brief is re-rendered from it.
+            from engine.spec_generator.spec_store import (
+                load_spec,
+                save_spec,
+                spec_json_path,
+                write_brief,
             )
-            target.write_text(updated_md, encoding="utf-8")
-
-            graph_file = specs_dir / project / "graph.json"
-            mod_info = {}
-            if graph_file.exists():
-                try:
-                    gdata = json.loads(graph_file.read_text(encoding="utf-8"))
-                    mod_info = gdata.get("modules", {}).get(module_name, {})
-                except Exception:
-                    pass
-            meta = parse_spec_metadata(updated_md, mod_info)
+            modules_dir = specs_dir / project / "modules"
+            spec = load_spec(spec_json_path(modules_dir, module_name))
+            if spec is None:
+                return JSONResponse({"error": f"No spec for module '{module_name}': run the pipeline first"}, status_code=404)
+            existing = {r.get("text") for r in spec.get("rules", [])}
+            for text in (str(r).strip() for r in business_rules):
+                if text and text not in existing:
+                    spec["rules"].append({"id": f"R{len(spec['rules']) + 1}", "text": text, "source": "",
+                                          "examples": [], "origin": "engineer"})
+            if domain_fields:
+                spec.setdefault("plan", {})["domain_fields"] = [str(f) for f in domain_fields]
+            if custom_functions:
+                spec.setdefault("plan", {})["domain_functions"] = [str(f) for f in custom_functions]
+            write_brief(modules_dir, module_name, spec)
+            save_spec(spec_json_path(modules_dir, module_name), spec)
+            updated_md = (modules_dir / f"spec_{module_name}.md").read_text(encoding="utf-8")
+            meta = parse_spec_metadata(updated_md, spec.get("facts", {}))
 
             return JSONResponse({
                 "status": "saved",
-                "path": f"{project}/modules/spec_{module_name}.md",
+                "path": f"{project}/modules/{module_name}.spec.json",
                 "content": updated_md,
                 "metadata": meta,
             })
@@ -674,23 +639,65 @@ async def api_specs(request):
         content = body.get("content", "")
         if not rel_path:
             return JSONResponse({"error": "Path required"}, status_code=400)
-        if rel_path != "constitution.md" and "<!-- USER_CUSTOMIZED_SPEC: true -->" not in content:
-            content = "<!-- USER_CUSTOMIZED_SPEC: true -->\n" + content
-        target = specs_dir / rel_path
+        target = (specs_dir / rel_path).resolve()
+        if not target.is_relative_to(specs_dir.resolve()) or target.suffix not in (".md", ".json"):
+            return JSONResponse({"error": "rel_path must be a .md or .spec.json file inside specs/"}, status_code=400)
+        if target.parent.name == "modules" and target.name.startswith("spec_") and target.suffix == ".md":
+            # The brief is generated; saving it would make the agent and the acceptance tests disagree.
+            json_name = target.name[len("spec_"):-len(".md")] + ".spec.json"
+            return JSONResponse(
+                {"error": f"{target.name} is generated from {json_name}: save the JSON instead"}, status_code=409
+            )
+        if target.name.endswith(".spec.json"):
+            from engine.spec_generator.spec_store import save_spec, write_brief
+            try:
+                spec = json.loads(content)
+            except json.JSONDecodeError as e:
+                return JSONResponse({"error": f"Invalid JSON: {e}"}, status_code=400)
+            module_name = target.name[: -len(".spec.json")]
+            if not isinstance(spec, dict) or spec.get("module") != module_name or "facts" not in spec:
+                return JSONResponse({"error": f"Not a spec for module '{module_name}'"}, status_code=400)
+            write_brief(target.parent, module_name, spec)
+            save_spec(target, spec)
+            brief = (target.parent / f"spec_{module_name}.md").read_text(encoding="utf-8")
+            return JSONResponse({"status": "saved", "path": rel_path, "content": brief})
+        if target.suffix != ".md":
+            return JSONResponse({"error": "Only *.spec.json files can be saved as JSON"}, status_code=400)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         return JSONResponse({"status": "saved", "path": rel_path, "content": content})
+
+
+async def api_specs_approve(request):
+    """Human sign-off on one module spec (pins the brief the coding agent will receive)."""
+    from engine.spec_generator.spec_store import approve, review_state
+
+    body = await request.json()
+    project = re.sub(r"[^a-z0-9_-]", "_", str(body.get("project", "")).strip().lower())
+    module = re.sub(r"[^A-Za-z0-9_-]", "_", str(body.get("module", "")).strip())
+    approved_by = str(body.get("approved_by", "")).strip()
+    if not project or not module or not approved_by:
+        return JSONResponse({"error": "project, module and approved_by are required"}, status_code=400)
+    modules_dir = WORKSPACE_DIR / "specs" / project / "modules"
+    try:
+        approve(modules_dir, module, approved_by, force=bool(body.get("force", False)))
+    except FileNotFoundError as e:
+        return JSONResponse({"error": str(e)}, status_code=404)
+    except ValueError as e:  # open questions left
+        return JSONResponse({"error": str(e)}, status_code=409)
+    return JSONResponse({"status": "approved", "module": module, "state": review_state(modules_dir, module)})
 
 
 async def api_live_test(request):
     """Live API Sandbox: Executes or simulates a real-time HTTP call against the generated module."""
     import time
     import uuid
+
     from engine.pipeline_runner import parse_spec_metadata
 
     try:
         body = await request.json()
-    except Exception:
+    except ValueError:  # empty or non-JSON body
         body = {}
 
     project = body.get("project", "pentaschool").strip()
@@ -807,7 +814,7 @@ async def api_database_schema(request):
 
         tables = dict(db_info.get("tables", {}))
         if not tables:
-            for mod_name, mod_data in modules_info.items():
+            for mod_name in modules_info:
                 tname = f"{mod_name}s" if not mod_name.endswith("s") else mod_name
                 tables[tname] = {
                     "columns": ["id (UUID)", "name (VARCHAR)", "status (VARCHAR)", "created_at (DATETIME)", "updated_at (DATETIME)"],
@@ -821,7 +828,7 @@ async def api_database_schema(request):
             "tables": tables,
             "relationships": db_info.get("relationships", [])
         })
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — HTTP boundary: any failure becomes a JSON 500
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
@@ -835,48 +842,169 @@ async def api_cli_health_check(request):
     if agy_exists:
         try:
             proc = await asyncio.create_subprocess_exec(
-                agy_path, "-p", "Ping. Reply with 'PONG_OK' only.",
-                "--dangerously-skip-permissions", "--model", "gemini-3.8-flash-high",
+                agy_path,
+                "--mode", "plan",
+                "--print-timeout", "30s",
+                "--model", AGENT_MODEL,
+                "-p", "Ping. Reply with 'PONG_OK' only.",
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=12.0)
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=35.0)
             if proc.returncode == 0:
                 cli_ping_result = stdout.decode("utf-8", errors="replace").strip()
             else:
                 cli_ping_result = f"Exit code {proc.returncode}: {stderr.decode('utf-8', errors='replace').strip()}"
-        except Exception as e:
-            cli_ping_result = f"Exception: {str(e)}"
+        except Exception as e:  # noqa: BLE001 — health probe: any CLI failure is reported, not raised
+            cli_ping_result = f"Exception: {e!s}"
 
-    odoo_path = WORKSPACE_DIR / "repos" / "odoo"
-    odoo_exists = odoo_path.exists()
-    odoo_addons_count = len(list((odoo_path / "addons").iterdir())) if (odoo_path / "addons").exists() else 0
+    repos_root = WORKSPACE_DIR / "repos"
+    repo_names = sorted(p.name for p in repos_root.iterdir() if p.is_dir() and not p.name.startswith(".")) if repos_root.exists() else []
 
     return JSONResponse({
         "status": "ok" if ("PONG_OK" in cli_ping_result or "pong" in cli_ping_result.lower() or "ok" in cli_ping_result.lower()) else "warning",
         "agy_binary": agy_path,
         "agy_available": agy_exists,
-        "model": "gemini-3.8-flash-high (Google Pro)",
+        "model": f"{AGENT_MODEL} (Google Pro)",
         "ping_response": cli_ping_result,
         "repo": {
-            "name": "odoo",
-            "exists": odoo_exists,
-            "addons_count": odoo_addons_count,
-            "core_modules": ["sale", "account", "crm", "stock", "purchase"]
+            "name": "repos/",
+            "exists": bool(repo_names),
+            "count": len(repo_names),
+            "names": repo_names[:20],
         }
     })
 
 
-async def serve_index(request):
-    index_file = STATIC_DIR / "index.html"
-    if index_file.exists():
-        return HTMLResponse(index_file.read_text(encoding="utf-8"))
-    return HTMLResponse("<h1>Đang tải giao diện...</h1>")
+def _safe_name(value: Any, pattern: str = r"[^A-Za-z0-9_-]") -> str:
+    """Project/module names come from the request: never let them carry path segments."""
+    return re.sub(pattern, "_", str(value or "").strip())
+
+
+async def serve_board(request):
+    return HTMLResponse((STATIC_DIR / "board.html").read_text(encoding="utf-8"))
+
+
+async def api_split_preview(request):
+    """0-token preview of how a repo under repos/ will be cut into modules (before any AI call)."""
+    from engine.core.split_report import split_report
+
+    repos_dir = (WORKSPACE_DIR / "repos").resolve()
+    repo = (WORKSPACE_DIR / str(request.query_params.get("repo", ""))).resolve()
+    if not repo.is_relative_to(repos_dir) or repo == repos_dir or not repo.is_dir():
+        return JSONResponse({"error": "repo must be a folder inside repos/"}, status_code=400)
+    report = await asyncio.to_thread(split_report, repo)
+    for m in report["modules"]:
+        m.pop("file_list", None)  # the board shows counts; the CLI `split --files` lists files
+    return JSONResponse(report)
+
+
+async def api_board_projects(request):
+    specs_dir = WORKSPACE_DIR / "specs"
+    projects = sorted(p.name for p in specs_dir.iterdir() if (p / "modules").is_dir()) if specs_dir.exists() else []
+    return JSONResponse({"projects": projects})
+
+
+async def api_board(request):
+    """Kanban view derived from specs + builds (read-only: cards move only when the pipeline verifies work)."""
+    from engine.spec_generator.board import build_board
+
+    project = _safe_name(request.query_params.get("project"))
+    project_dir = WORKSPACE_DIR / "specs" / project
+    if not project or not (project_dir / "modules").is_dir():
+        return JSONResponse({"error": f"Unknown project '{project}'"}, status_code=404)
+    board = build_board(project_dir)
+    board["pipeline_running"] = pipeline_running
+    return JSONResponse(board)
+
+
+async def api_spec_json(request):
+    """Full spec JSON of one module, for the board's spec editor (saved back through POST /api/specs)."""
+    from engine.spec_generator.spec_store import load_spec, spec_json_path
+
+    project = _safe_name(request.query_params.get("project"))
+    module = _safe_name(request.query_params.get("module"))
+    spec = load_spec(spec_json_path(WORKSPACE_DIR / "specs" / project / "modules", module)) if project and module else None
+    if spec is None:
+        return JSONResponse({"error": f"No spec for module '{module}' in project '{project}'"}, status_code=404)
+    return JSONResponse(spec)
+
+
+async def api_specs_answer(request):
+    """Record an engineer decision for an open question (re-renders the brief from the JSON)."""
+    from engine.spec_generator.spec_store import answer
+
+    body = await request.json()
+    project, module = _safe_name(body.get("project")), _safe_name(body.get("module"))
+    text = str(body.get("text", "")).strip()
+    if not project or not module or not text:
+        return JSONResponse({"error": "project, module and text are required"}, status_code=400)
+    try:
+        answer(WORKSPACE_DIR / "specs" / project / "modules", module, int(body.get("number", 0)), text)
+    except (FileNotFoundError, IndexError, ValueError) as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    return JSONResponse({"status": "saved"})
+
+
+async def api_module_revert(request):
+    """Drop the kept worktree + branch of a module that failed verification (main was never touched)."""
+    from engine.pipeline.module_builder import discard_worktree
+    from engine.spec_generator.board import latest_session
+
+    body = await request.json()
+    project, module = _safe_name(body.get("project")), _safe_name(body.get("module"))
+    project_dir = WORKSPACE_DIR / "specs" / project
+    session = latest_session(project_dir, module) if project and module else None
+    build = (session or {}).get("build") or {}
+    if not session or session.get("status") not in ("NEEDS_HUMAN_REVIEW", "AGENT_MISSING", "MISSING_CONTEXT"):
+        return JSONResponse({"error": "Only a module waiting for human review can be reverted"}, status_code=409)
+    allowed = [(project_dir / "output").resolve(), (WORKSPACE_DIR / "outputs").resolve()]  # outputs/ = old layout
+    output_repo = (WORKSPACE_DIR / Path(session["output_module_dir"]).parent).resolve()
+    worktree = Path(build["worktree"]).resolve() if build.get("worktree") else None
+    inside = lambda p: any(p.is_relative_to(a) for a in allowed)
+    if not inside(output_repo) or (worktree and not inside(worktree)):
+        return JSONResponse({"error": "Refusing to touch paths outside the project's output folder"}, status_code=400)
+    if worktree:
+        await discard_worktree(output_repo, worktree, build.get("branch", f"ai/{module}"))
+    session["status"] = "REVERTED"
+    session.setdefault("build", {})["status"] = "REVERTED"
+    session_files = sorted(project_dir.glob(f"cli_sessions*/cli_{module}.json"), key=lambda p: p.stat().st_mtime)
+    session_files[-1].write_text(json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8")
+    return JSONResponse({"status": "reverted", "module": module})
+
+
+async def api_project_delete(request):
+    """Delete a whole project: specs/<project>/ (specs, sessions, generated code of every language).
+    The source repo under repos/ is kept unless delete_repo is set."""
+    from engine.pipeline.module_builder import force_rmtree
+
+    body = await request.json()
+    project = _safe_name(body.get("project"))
+    specs_root = (WORKSPACE_DIR / "specs").resolve()
+    project_dir = (specs_root / project).resolve()
+    if not project or project_dir.parent != specs_root or not project_dir.is_dir():
+        return JSONResponse({"error": f"Unknown project '{project}'"}, status_code=404)
+    if pipeline_running:
+        return JSONResponse({"error": "Pipeline đang chạy: dừng hoặc chờ xong rồi mới xóa"}, status_code=409)
+    if str(body.get("confirm", "")) != project:
+        return JSONResponse({"error": "confirm must repeat the project name"}, status_code=400)
+
+    targets = [project_dir]
+    outputs = WORKSPACE_DIR / "outputs"  # old layout: outputs/<project>_<stack> and its worktrees
+    suffix = r"_(clone|laravel|ts|rust|go|fastapi|spring|dotnet|refactored)"
+    for base in (outputs, outputs / ".worktrees"):
+        if base.is_dir():
+            targets += [p for p in base.iterdir() if p.is_dir() and re.fullmatch(re.escape(project) + suffix, p.name)]
+    if body.get("delete_repo") and (WORKSPACE_DIR / "repos" / project).is_dir():
+        targets.append(WORKSPACE_DIR / "repos" / project)
+    for t in targets:
+        await asyncio.to_thread(force_rmtree, t)
+    return JSONResponse({"status": "deleted", "deleted": [t.relative_to(WORKSPACE_DIR).as_posix() for t in targets]})
 
 
 routes = [
-    Route("/", serve_index),
+    Route("/", serve_board),  # the Kanban board is the only UI
     Route("/api/pipeline/stream", sse_event_stream),
     Route("/api/pipeline/start", api_start_pipeline, methods=["POST"]),
     Route("/api/pipeline/finalize", api_finalize_pipeline, methods=["POST"]),
@@ -887,6 +1015,15 @@ routes = [
     Route("/api/cli-sessions", api_get_cli_sessions),
     Route("/api/cli/execute", api_execute_cli, methods=["POST"]),
     Route("/api/specs", api_specs, methods=["GET", "POST"]),
+    Route("/api/specs/approve", api_specs_approve, methods=["POST"]),
+    Route("/api/specs/answer", api_specs_answer, methods=["POST"]),
+    Route("/api/specs/json", api_spec_json),
+    Route("/board", serve_board),
+    Route("/api/split", api_split_preview),
+    Route("/api/board", api_board),
+    Route("/api/board/projects", api_board_projects),
+    Route("/api/modules/revert", api_module_revert, methods=["POST"]),
+    Route("/api/projects/delete", api_project_delete, methods=["POST"]),
     Route("/api/outputs/delete", api_delete_output, methods=["POST"]),
     Route("/api/cli/health-check", api_cli_health_check, methods=["GET", "POST"]),
     Route("/api/live-test", api_live_test, methods=["POST"]),

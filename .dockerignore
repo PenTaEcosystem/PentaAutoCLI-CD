@@ -1,0 +1,14 @@
+.git
+.pytest_cache
+.pytest_tmp*
+.ruff_cache
+__pycache__
+*.pyc
+node_modules
+.venv
+venv
+specs/agy_probe/output/.worktrees
+specs/*/output/.worktrees
+outputs/.worktrees
+repos/.git
+*.log

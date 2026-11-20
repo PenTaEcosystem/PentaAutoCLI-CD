@@ -1,0 +1,9 @@
+or {
+  `console.log($msg)` as $call where {
+    register_diagnostic(span=$call, message="Production AI Gate: Remove debug console.log() before CI/CD.", severity="error")
+  },
+  `new Error($msg)` as $err where {
+    $msg <: r".*TODO.*",
+    register_diagnostic(span=$err, message="Production AI Gate: Placeholder TODO error must be implemented.", severity="error")
+  }
+}
