@@ -114,6 +114,28 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+_CODE_SUFFIXES = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rs", ".go", ".php"}
+
+_TEST_FILE_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|specs?)/|(?:^|/)(?:test_[^/]+|[^/]+(?:\.test|\.spec|_test)\.[A-Za-z0-9]+)$",
+    re.IGNORECASE,
+)
+
+STUB_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "unimplemented-stub",
+        re.compile(
+            r"""(?i)(?:throw\s+new\s+\w*Error\s*\([^)]*(?:not\s+implemented|unavailable|todo\b|placeholder|stub)|raise\s+NotImplementedError\b|\b(?:todo|unimplemented)!\s*\(|panic\s*\(\s*["'][^"']*(?:not\s+implemented|todo\b))"""
+        ),
+    ),
+    (
+        "unavailable-stub-constant",
+        re.compile(
+            r"""(?i)\b(?:RENDERER_BLOCKED|STUB_ERROR|NOT_IMPLEMENTED_MSG)\b\s*=\s*["'][^"']*(?:unavailable|not\s+installed|not\s+implemented)"""
+        ),
+    ),
+)
+
 # Variables git exports to hooks that pin every nested git call to the outer repository.
 _GIT_REPO_ENV = {
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
@@ -253,6 +275,38 @@ def _extract_json_payload(raw_text: str) -> object | None:
     return None
 
 
+def _place_biome_config(biome_bin: str, config_path: Path, target_dir: Path) -> Path | None:
+    """Copy the Biome config into ``target_dir`` so Biome treats the target as its project.
+
+    Relative plugin paths are rewritten to absolute ones. Returns the file written, which the
+    caller removes afterwards, or None when the target already has its own Biome config (then
+    the caller keeps using ``--config-path``).
+    """
+    target = target_dir.resolve()
+    if any((target / name).exists() for name in ("biome.json", "biome.jsonc")):
+        return None
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    base = config_path.resolve().parent
+    plugins = config.get("plugins")
+    if isinstance(plugins, list):
+        config["plugins"] = [
+            (base / p).resolve().as_posix() if isinstance(p, str) and not Path(p).is_absolute() else p
+            for p in plugins
+        ]
+    local = target / "biome.json"
+    try:
+        local.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    except OSError:
+        return None
+    # Biome always checks its own config file: write it in Biome's format so the copy
+    # never shows up as a formatting error in the code under review.
+    _run_subprocess([biome_bin, "format", "--write", "biome.json"], cwd=target, timeout=30)
+    return local
+
+
 def _is_ignored_path(rel_path: Path, is_repo_root: bool) -> bool:
     """Determine if a path should be excluded from scanning."""
     if any(part in IGNORED_DIR_NAMES for part in rel_path.parts):
@@ -332,6 +386,63 @@ def scan_secrets_builtin(files: Sequence[Path], base_dir: Path) -> list[Diagnost
                             message=f"Potential hardcoded secret matched pattern '{rule_id}'.",
                         )
                     )
+    return diagnostics
+
+
+def scan_unsolicited_markdown(files: Sequence[Path], base_dir: Path) -> list[DiagnosticItem]:
+    """Block unsolicited Markdown files generated inside a migration output repository."""
+    diagnostics: list[DiagnosticItem] = []
+    for file_path in files:
+        if file_path.suffix.lower() != ".md":
+            continue
+        rel_file = _rel_display(file_path, base_dir)
+        diagnostics.append(
+            DiagnosticItem(
+                file=rel_file,
+                line=1,
+                rule="policy/unsolicited-markdown",
+                severity="error",
+                message=(
+                    f"Unsolicited Markdown file '{rel_file}' is forbidden in the migrated output repo. "
+                    "Remove it and keep only executable code, tests, and config."
+                ),
+            )
+        )
+    return diagnostics
+
+
+def scan_unimplemented_stubs(files: Sequence[Path], base_dir: Path) -> list[DiagnosticItem]:
+    """Block placeholder/unavailable stubs in non-test production source files."""
+    diagnostics: list[DiagnosticItem] = []
+    for file_path in files:
+        if file_path.suffix.lower() not in _CODE_SUFFIXES:
+            continue
+        rel_file = _rel_display(file_path, base_dir)
+        if _TEST_FILE_RE.search(rel_file):
+            continue
+        try:
+            text = file_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line_no, raw_line in enumerate(text.splitlines(), start=1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith(("//", "#", "/*", "*")):
+                continue
+            for rule_id, pattern in STUB_PATTERNS:
+                if pattern.search(raw_line):
+                    diagnostics.append(
+                        DiagnosticItem(
+                            file=rel_file,
+                            line=line_no,
+                            rule=f"policy/{rule_id}",
+                            severity="error",
+                            message=(
+                                "Unimplemented/unavailable stub detected in production code: "
+                                "implement the real spec behavior instead of throwing a placeholder error."
+                            ),
+                        )
+                    )
+                    break
     return diagnostics
 
 
@@ -442,6 +553,15 @@ class PreCIGateRunner:
         else:
             tools_used.append("builtin-secret-scanner")
             diagnostics.extend(scan_secrets_builtin(files, target_dir))
+
+        # 1b. Durable output-repo guardrails (unsolicited Markdown + unimplemented stubs)
+        if not is_repo_root:
+            md_diags = scan_unsolicited_markdown(files, target_dir)
+            stub_diags = scan_unimplemented_stubs(files, target_dir)
+            if md_diags or stub_diags:
+                tools_used.append("output-policy-guards")
+            diagnostics.extend(md_diags)
+            diagnostics.extend(stub_diags)
 
         # 2. SQLGlot validation for Python files
         py_files = [f for f in files if f.suffix.lower() == ".py"]
@@ -572,29 +692,30 @@ class PreCIGateRunner:
                 ],
             )
 
-        if auto_fix:
-            fix_cmd = [
+        # Biome only runs type-aware rules (domain "types", e.g. noFloatingPromises) on files
+        # inside the project that owns the config. With --config-path pointing at gates/, the
+        # target directory is outside that project and those rules silently report nothing,
+        # so place a copy of the production config in the target for the duration of the run.
+        local_config = None if is_repo_root else _place_biome_config(biome_bin, config_path, target_dir)
+        config_args = [] if local_config else ["--config-path", str(config_path.resolve())]
+        try:
+            if auto_fix:
+                fix_cmd = [biome_bin, "check", "--colors=off", *config_args, "--write", "."]
+                _run_subprocess(fix_cmd, cwd=target_dir.resolve(), timeout=60)
+
+            ci_cmd = [
                 biome_bin,
-                "check",
+                "ci",
                 "--colors=off",
-                "--config-path",
-                str(config_path.resolve()),
-                "--write",
+                *config_args,
+                "--reporter=json",
+                "--max-diagnostics=none",
                 ".",
             ]
-            _run_subprocess(fix_cmd, cwd=target_dir.resolve(), timeout=60)
-
-        ci_cmd = [
-            biome_bin,
-            "ci",
-            "--colors=off",
-            "--config-path",
-            str(config_path.resolve()),
-            "--reporter=json",
-            "--max-diagnostics=none",
-            ".",
-        ]
-        rc, out, err = _run_subprocess(ci_cmd, cwd=target_dir.resolve(), timeout=60)
+            rc, out, err = _run_subprocess(ci_cmd, cwd=target_dir.resolve(), timeout=60)
+        finally:
+            if local_config:
+                local_config.unlink(missing_ok=True)
         duration_ms = int((time.perf_counter() - started) * 1000)
 
         diagnostics: list[DiagnosticItem] = []
@@ -913,10 +1034,15 @@ class PreCIGateRunner:
         return (GateStatus.FAIL if diagnostics else GateStatus.PASS), ["php"], diagnostics, notes
 
     def _run_typescript_checks(
-        self, target_dir: Path, ts_configs: Sequence[Path]
+        self, target_dir: Path, ts_files: Sequence[Path], ts_configs: Sequence[Path]
     ) -> tuple[GateStatus, list[str], list[DiagnosticItem], list[str]]:
-        """Run `tsc --noEmit` when tsconfig.json is present."""
-        if not ts_configs:
+        """Run `tsc --noEmit` (when tsconfig.json exists) and real `node --test` on TS unit tests."""
+        test_files = [
+            f
+            for f in ts_files
+            if f.name.endswith((".test.ts", ".spec.ts", ".test.mts", ".spec.mts"))
+        ]
+        if not ts_configs and not test_files:
             return (
                 GateStatus.PASS,
                 ["biome-v2-types"],
@@ -924,35 +1050,95 @@ class PreCIGateRunner:
                 ["No tsconfig.json; TS linting covered by Biome v2 in Gate 1"],
             )
 
-        tsc_bin = self._tsc_binary(target_dir)
-        if not tsc_bin:
-            return (
-                GateStatus.SKIPPED_TOOL_MISSING,
-                ["tsc"],
-                [],
-                ["tsconfig.json found but TypeScript compiler (tsc) is not installed"],
-            )
-
+        tools: list[str] = []
         diagnostics: list[DiagnosticItem] = []
         notes: list[str] = []
-        for tsconfig in ts_configs:
-            rc, out, err = _run_subprocess(
-                [tsc_bin, "--noEmit", "-p", str(tsconfig)],
-                cwd=tsconfig.parent,
-                timeout=90,
-            )
-            if rc != 0:
-                diagnostics.append(
-                    DiagnosticItem(
-                        file=_rel_display(tsconfig, target_dir),
-                        rule="tsc/type-error",
-                        message="\n".join((out + "\n" + err).strip().splitlines()[:15]),
-                    )
-                )
-            else:
-                notes.append(f"tsc --noEmit passed ({tsconfig.parent.name})")
+        missing_tool = False
 
-        return (GateStatus.FAIL if diagnostics else GateStatus.PASS), ["tsc"], diagnostics, notes
+        if ts_configs:
+            tsc_bin = self._tsc_binary(target_dir)
+            if not tsc_bin:
+                tools.append("tsc (MISSING)")
+                notes.append("tsconfig.json found but TypeScript compiler (tsc) is not installed")
+                missing_tool = True
+            else:
+                tools.append("tsc")
+                workbench_types = self.workspace_root / "node_modules" / "@types"
+                for tsconfig in ts_configs:
+                    has_local_types = any(
+                        (p / "node_modules" / "@types").is_dir()
+                        for p in (tsconfig.parent, *tsconfig.parent.parents)
+                    )
+                    ephemeral_cfg: Path | None = None
+                    active_cfg = tsconfig
+                    if not has_local_types and workbench_types.is_dir():
+                        ephemeral_cfg = tsconfig.parent / f".tsconfig.penta_gate.{uuid.uuid4().hex[:8]}.json"
+                        ephemeral_cfg.write_text(
+                            json.dumps(
+                                {
+                                    "extends": f"./{tsconfig.name}",
+                                    "compilerOptions": {"typeRoots": [str(workbench_types.resolve())]},
+                                }
+                            )
+                            + "\n",
+                            encoding="utf-8",
+                        )
+                        active_cfg = ephemeral_cfg
+                    try:
+                        rc, out, err = _run_subprocess(
+                            [tsc_bin, "--noEmit", "-p", str(active_cfg)],
+                            cwd=tsconfig.parent,
+                            timeout=90,
+                        )
+                    finally:
+                        if ephemeral_cfg is not None:
+                            ephemeral_cfg.unlink(missing_ok=True)
+                    if rc != 0:
+                        diagnostics.append(
+                            DiagnosticItem(
+                                file=_rel_display(tsconfig, target_dir),
+                                rule="tsc/type-error",
+                                message="\n".join((out + "\n" + err).strip().splitlines()[:25]),
+                            )
+                        )
+                    else:
+                        notes.append(f"tsc --noEmit passed ({tsconfig.parent.name})")
+
+        if test_files:
+            node_bin = shutil.which("node")
+            if not node_bin:
+                tools.append("node-test (MISSING)")
+                notes.append("TS test files found but Node.js (node) is not installed")
+                missing_tool = True
+            else:
+                tools.append("node-test")
+                cmd = [
+                    node_bin,
+                    "--experimental-strip-types",
+                    "--no-warnings",
+                    "--test",
+                    *[str(f) for f in test_files],
+                ]
+                rc, out, err = _run_subprocess(cmd, cwd=target_dir.resolve(), timeout=120)
+                if rc != 0:
+                    diagnostics.append(
+                        DiagnosticItem(
+                            file="node-test",
+                            rule="node-test/test-failure",
+                            message=_signal_lines(out + "\n" + err, max_lines=30)
+                            or f"node --test exited with code {rc}",
+                        )
+                    )
+                else:
+                    notes.append(f"node --test passed ({len(test_files)} file(s))")
+
+        if diagnostics:
+            status = GateStatus.FAIL
+        elif missing_tool:
+            status = GateStatus.SKIPPED_TOOL_MISSING
+        else:
+            status = GateStatus.PASS
+        return status, tools, diagnostics, notes
 
     def gate_2_polyglot_toolchain(
         self, target_dir: Path, files: Sequence[Path], stack: str = "auto"
@@ -966,8 +1152,11 @@ class PreCIGateRunner:
         go_mods = [f for f in files if f.name == "go.mod"]
         php_files = [f for f in files if f.suffix.lower() == ".php"]
         composer_files = [f for f in files if f.name == "composer.json"]
-        ts_files = [f for f in files if f.suffix.lower() in {".ts", ".tsx"}]
+        ts_files = [f for f in files if f.suffix.lower() in {".ts", ".tsx", ".mts"}]
         ts_configs = [f for f in files if f.name == "tsconfig.json"]
+        ts_test_files = [
+            f for f in ts_files if f.name.endswith((".test.ts", ".spec.ts", ".test.mts", ".spec.mts"))
+        ]
 
         checks: list[tuple[GateStatus, list[str], list[DiagnosticItem], list[str]]] = []
 
@@ -995,9 +1184,9 @@ class PreCIGateRunner:
             elif norm_stack in ("laravel", "php"):
                 checks.append((GateStatus.SKIPPED_NO_FILES, ["php"], [], ["No PHP files found"]))
 
-        if norm_stack == "typescript" or (norm_stack == "auto" and ts_configs):
+        if norm_stack == "typescript" or (norm_stack == "auto" and (ts_configs or ts_test_files)):
             if ts_files or ts_configs:
-                checks.append(self._run_typescript_checks(target_dir, ts_configs))
+                checks.append(self._run_typescript_checks(target_dir, ts_files, ts_configs))
             elif norm_stack == "typescript":
                 checks.append((GateStatus.SKIPPED_NO_FILES, ["tsc"], [], ["No TypeScript files found"]))
 
@@ -1148,7 +1337,9 @@ class PreCIGateRunner:
         return staged
 
     @staticmethod
-    def _build_diagnostics_prompt(gates: Sequence[GateCheckResult], max_lines: int = 40) -> str:
+    def _build_diagnostics_prompt(
+        gates: Sequence[GateCheckResult], max_lines: int = 40, strict_tools: bool = True
+    ) -> str:
         """Build a compact error summary for autonomous AI self-healing retries."""
         lines: list[str] = []
         for gate in gates:
@@ -1166,6 +1357,11 @@ class PreCIGateRunner:
                     if len(lines) >= max_lines:
                         lines.append("... (truncated additional diagnostics)")
                         return "\n".join(lines)
+            elif strict_tools and gate.status == GateStatus.SKIPPED_TOOL_MISSING:
+                lines.append(f"[{gate.gate_id}] (tool-missing): {gate.summary}")
+                if len(lines) >= max_lines:
+                    lines.append("... (truncated additional diagnostics)")
+                    return "\n".join(lines)
         return "\n".join(lines)
 
     def run(
@@ -1242,7 +1438,7 @@ class PreCIGateRunner:
             stack=stack,
             overall_status=overall_status,
             gates=gates,
-            failed_diagnostics_prompt=self._build_diagnostics_prompt(gates),
+            failed_diagnostics_prompt=self._build_diagnostics_prompt(gates, strict_tools=strict_tools),
             timestamp=datetime.now(UTC).isoformat(),
         )
 

@@ -40,6 +40,8 @@ def test_biome_v2_blocks_ai_antipatterns(tmp_path):
     prompt = report.failed_diagnostics_prompt
     assert "noExplicitAny" in prompt
     assert "noFloatingPromises" in prompt
+    # the production config copied in for type-aware rules is removed after the run
+    assert not (tmp_path / "biome.json").exists()
     assert "Production AI Gate" in prompt
 
 
@@ -57,6 +59,7 @@ def test_biome_v2_passes_clean_typescript(tmp_path):
         "  return await calculateTotal(order);\n"
         "}\n",
         encoding="utf-8",
+        newline="\n",
     )
 
     runner = PreCIGateRunner(workspace_root=WORKSPACE_ROOT)
@@ -293,3 +296,84 @@ def test_non_ast_grep_sg_binary_on_linux_does_not_masquerade_as_ast_grep(tmp_pat
     gate_0 = _gate_by_id(report, "gate_0")
     assert gate_0.status == GateStatus.SKIPPED_TOOL_MISSING
     assert report.overall_status == "FAIL"
+    assert "tool-missing" in report.failed_diagnostics_prompt
+
+
+def test_gate2_typescript_runs_tsc_and_node_unit_tests(tmp_path):
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    mod = tmp_path / "calc"
+    mod.mkdir()
+    (mod / "package.json").write_text('{"type": "module"}\n', encoding="utf-8")
+    (mod / "tsconfig.json").write_text(
+        '{\n  "compilerOptions": {\n    "target": "ES2022",\n    "module": "NodeNext",\n'
+        '    "moduleResolution": "NodeNext",\n    "strict": true,\n    "noEmit": true,\n'
+        '    "allowImportingTsExtensions": true,\n    "verbatimModuleSyntax": true\n  },\n'
+        '  "include": ["./**/*.ts"]\n}\n',
+        encoding="utf-8",
+    )
+    (mod / "service.ts").write_text(
+        "export function double(n: number): number {\n  return n * 2;\n}\n",
+        encoding="utf-8",
+    )
+    (mod / "service.test.ts").write_text(
+        'import assert from "node:assert/strict";\n'
+        'import { it } from "node:test";\n'
+        'import { double } from "./service.ts";\n\n'
+        'it("doubles", () => {\n  assert.equal(double(21), 42);\n});\n',
+        encoding="utf-8",
+    )
+
+    runner = PreCIGateRunner(workspace_root=WORKSPACE_ROOT)
+    good = runner.run(tmp_path, stack="typescript", auto_fix=True)
+    g2 = _gate_by_id(good, "gate_2")
+    assert good.overall_status == "PASS", good.failed_diagnostics_prompt
+    assert g2.status == GateStatus.PASS
+    assert "tsc" in g2.tool_used and "node-test" in g2.tool_used
+
+    # Break unit test assertion: Gate 2 must catch it via node --test.
+    (mod / "service.ts").write_text(
+        "export function double(n: number): number {\n  return n * 3;\n}\n",
+        encoding="utf-8",
+    )
+    bad = runner.run(tmp_path, stack="typescript", auto_fix=True)
+    g2_bad = _gate_by_id(bad, "gate_2")
+    assert bad.overall_status == "FAIL"
+    assert g2_bad.status == GateStatus.FAIL
+    assert any(d.rule == "node-test/test-failure" for d in g2_bad.diagnostics)
+
+
+def test_gate0_blocks_unsolicited_markdown_and_unavailable_stubs(tmp_path):
+    mod = tmp_path / "markdown_mod"
+    mod.mkdir()
+    (mod / "service.ts").write_text(
+        'export const RENDERER_BLOCKED = "markdown renderer unavailable: markdown-it is not installed";\n'
+        "export function render(): string {\n"
+        '  throw new Error("renderer unavailable");\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    (mod / "NOTES.md").write_text("# Unsolicited agent notes\n", encoding="utf-8")
+
+    runner = PreCIGateRunner(workspace_root=WORKSPACE_ROOT)
+    report = runner.run(tmp_path, stack="typescript")
+    gate_0 = _gate_by_id(report, "gate_0")
+    rules = {d.rule for d in gate_0.diagnostics}
+
+    assert report.overall_status == "FAIL"
+    assert gate_0.status == GateStatus.FAIL
+    assert "policy/unsolicited-markdown" in rules
+    assert "policy/unimplemented-stub" in rules
+    assert "policy/unavailable-stub-constant" in rules
+
+    # Removing the unsolicited .md and implementing real behavior passes Gate 0.
+    (mod / "NOTES.md").unlink()
+    (mod / "service.ts").write_text(
+        "// Never throw unavailable stubs in production.\n"
+        "export function render(text: string): string {\n"
+        "  return `<p>${text}</p>`;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    clean_report = runner.run(tmp_path, stack="typescript")
+    assert _gate_by_id(clean_report, "gate_0").status == GateStatus.PASS
