@@ -12,10 +12,12 @@ Consolidated directory structure:
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import re
 import shutil
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -37,6 +39,8 @@ from engine.spec_generator.spec_store import (
     acceptance_cases,
     brief_sha256,
     build_facts,
+    contract_text,
+    load_contracts,
     load_spec,
     refresh_spec,
     review_state,
@@ -45,10 +49,12 @@ from engine.spec_generator.spec_store import (
     write_brief,
 )
 
-# agy model (`agy models` lists them); override with PENTA_AGY_MODEL, e.g. gemini-4-hydrogen-high.
-AGENT_MODEL = os.environ.get("PENTA_AGY_MODEL", "gemini-4-hydrogen-high")  # answered the real extraction prompt in 82 s
-# Haiku while the pipeline is being validated (cheap, fast); set PENTA_CLAUDE_MODEL=sonnet or opus for real migrations.
-CLAUDE_MODEL = os.environ.get("PENTA_CLAUDE_MODEL", "haiku")
+# agy model (`agy models` lists them); override with PENTA_AGY_MODEL, e.g. gemini-4-hydrogen-xhigh.
+AGENT_MODEL = os.environ.get("PENTA_AGY_MODEL", "gemini-4-hydrogen-xhigh")
+# Claude Opus 5.5 with high effort by default; escalates to xhigh on retry attempts (pstack-models).
+CLAUDE_MODEL = os.environ.get("PENTA_CLAUDE_MODEL", "opus")
+CLAUDE_EFFORT = os.environ.get("PENTA_CLAUDE_EFFORT", "high")
+CLAUDE_RETRY_EFFORT = os.environ.get("PENTA_CLAUDE_RETRY_EFFORT", "xhigh")
 
 
 def find_claude_cmd() -> list[str] | None:
@@ -87,6 +93,56 @@ def find_agy_cli() -> str:
         if p.exists() and (os.name == "nt" or os.access(p, os.X_OK)):
             return str(p)
     return "agy"
+
+
+def _repo_scan_fingerprint(repo_dir: Path) -> str:
+    """Fast fingerprint of a source repository so unchanged repos skip redundant Stage 1 AST rescans."""
+    if (repo_dir / ".git").exists():
+        try:
+            head = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            status = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if head.returncode == 0 and status.returncode == 0:
+                h = hashlib.sha256()
+                h.update(head.stdout.strip().encode("utf-8"))
+                h.update(b"\n")
+                h.update(status.stdout.encode("utf-8"))
+                return f"git:{h.hexdigest()[:24]}"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    h = hashlib.sha256()
+    count = 0
+    for p in sorted(repo_dir.rglob("*")):
+        if p.is_file() and ".git" not in p.parts:
+            st = p.stat()
+            h.update(f"{p.relative_to(repo_dir).as_posix()}:{st.st_size}:{st.st_mtime_ns}\n".encode())
+            count += 1
+    return f"fs:{count}:{h.hexdigest()[:24]}"
+
+
+def _parse_target_modules(target_module: str | None) -> list[str]:
+    """Parse single or comma-separated `--module a,b,c` selector into normalized module names."""
+    if not target_module:
+        return []
+    out: list[str] = []
+    for part in target_module.split(","):
+        cleaned = part.strip().lower()
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    return out
 
 
 def parse_spec_metadata(spec_text: str, mod_info: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -136,21 +192,24 @@ class AsyncPipelineRunner:
         self.specs_dir = self.workspace / "specs"
         self.outputs_dir = self.workspace / "outputs"
         self.agy_cli = find_agy_cli()
-        # Coding agents in priority order: Claude Code first, agy (Google Pro) as fallback.
+        # Coding agents in priority order: agy (Gemini 4 Hydrogen XHigh) first, Claude Code (Opus 5.5) as fallback.
         # Each entry is the command before "-p <prompt>"; tests swap this list for a fake agent.
-        # Claude only gets acceptEdits (file writes); the Pre-CI gate runs the tests, not the agent.
+        # Both get file-write permissions only; the Pre-CI gate runs the tests, not the agent.
         claude = find_claude_cmd()
         self.agents: list[tuple[str, list[str]]] = [
-            *([("claude", [*claude, "--permission-mode", "acceptEdits", "--model", CLAUDE_MODEL])] if claude else []),
             # accept-edits: file writes only (verified with agy 1.5.13); the gate runs the tests, not the agent.
             ("agy", [self.agy_cli, "--mode", "accept-edits", "--model", AGENT_MODEL]),
+            *([("claude", [*claude, "--permission-mode", "acceptEdits", "--strict-mcp-config",
+                           "--tools", "Read,Write,Edit,Glob,Grep",
+                           "--model", CLAUDE_MODEL, "--effort", CLAUDE_EFFORT])] if claude else []),
         ]
-        # Stage 3 rule extraction: read-only answer, no tools at all; prompt goes through stdin for Claude.
+        # Stage 3 rule extraction: read-only answer, no tools or MCP servers at all.
         self.rule_extractors = [
-            *([("claude", [*claude, "-p", "--tools", "", "--output-format", "json",
-                           "--json-schema", json.dumps(RULES_SCHEMA), "--model", CLAUDE_MODEL], True)] if claude else []),
             # plan = read-only; --output-format json wraps clean response text; print-timeout guards runaway turns.
             ("agy", [self.agy_cli, "--mode", "plan", "--print-timeout", "300s", "--output-format", "json", "--model", AGENT_MODEL, "-p"], False),
+            *([("claude", [*claude, "-p", "--tools", "", "--strict-mcp-config", "--output-format", "json",
+                           "--json-schema", json.dumps(RULES_SCHEMA),
+                           "--model", CLAUDE_MODEL, "--effort", CLAUDE_EFFORT], True)] if claude else []),
         ]
 
         # Ensure only the 3 clean data directories exist
@@ -167,20 +226,36 @@ class AsyncPipelineRunner:
         custom_instructions: str = "",
         target_module: str | None = None,
         max_modules: int = 15,
+        force_rescan: bool = False,
+        max_parallel: int = 3,
     ) -> dict[str, Any]:
         """
         Execute end-to-end pipeline with real-time SSE event publishing and Multi-CLI session tracking.
         Supports dynamic Target Stacks: 'laravel', 'python', 'typescript', 'refactor'.
         Supports Incremental / Modular updates via target_module (chỉ chạy lại module cần sửa).
         """
+        live_log_file: Path | None = None
+
         async def emit(channel: str, text: str, data: dict[str, Any] | None = None):
+            payload = {
+                "ts": datetime.now(UTC).isoformat(),
+                "channel": channel,
+                "text": text,
+                "data": data or {},
+            }
             if event_queue:
-                payload = {
-                    "channel": channel,
-                    "text": text,
-                    "data": data or {}
-                }
                 await event_queue.put(payload)
+            if live_log_file is not None and channel in ("stage", "system", "speckit", "pytest", "cli_reasoning", "cli_block"):
+                try:
+                    compact_data = {
+                        k: v for k, v in (data or {}).items()
+                        if k in ("stage_index", "status", "percent", "module", "line", "cli_id", "title")
+                    }
+                    entry = {"ts": payload["ts"], "channel": channel, "text": text[:500], "data": compact_data}
+                    with live_log_file.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                except OSError:
+                    pass
 
         # Normalize target stack
         target_stack = (target_stack or "laravel").strip().lower()
@@ -226,7 +301,7 @@ class AsyncPipelineRunner:
         elif target_stack == "typescript":
             clone_folder_name = f"{base_project}_ts"
             cli_subfolder = "cli_sessions_ts"
-            stack_label = "TypeScript / React Native"
+            stack_label = "TypeScript (Node / Clean Architecture)"
         elif target_stack == "refactor":
             clone_folder_name = f"{base_project}_refactored"
             cli_subfolder = "cli_sessions_refactor"
@@ -246,6 +321,11 @@ class AsyncPipelineRunner:
         project_cli_dir = project_spec_root / cli_subfolder
         for d in [project_spec_root, project_modules_dir, project_slices_dir, project_cli_dir]:
             d.mkdir(parents=True, exist_ok=True)
+        live_log_file = project_spec_root / "live_log.jsonl"
+        # Trim very old live logs when starting a new run so SSE tailing stays fast.
+        if live_log_file.exists() and live_log_file.stat().st_size > 256_000:
+            tail_lines = live_log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]
+            live_log_file.write_text("\n".join(tail_lines) + "\n", encoding="utf-8")
 
         # -------------------------------------------------------------
         # STAGE 0: REPO INGESTION (BỎ REPO VÀO)
@@ -315,12 +395,32 @@ class AsyncPipelineRunner:
         await emit("stage", "Bắt đầu Stage 1: Quét tĩnh Tree-sitter & SQLGlot (0% Token)", {
             "stage_index": 1, "status": "active", "percent": 22
         })
-        await emit("scanner", f"[AST] Khởi chạy Tree-sitter scanner trên repos/{base_project}/...")
 
-        builder = GraphBuilder(root_dir=target_repo_dir)
-        graph = builder.build()
         graph_file = project_spec_root / "graph.json"
-        builder.save_graph(graph_file)
+        repo_fp = _repo_scan_fingerprint(target_repo_dir)
+        graph: dict[str, Any] | None = None
+        if not force_rescan and graph_file.exists():
+            try:
+                cached_graph = json.loads(graph_file.read_text(encoding="utf-8"))
+                if (
+                    isinstance(cached_graph, dict)
+                    and cached_graph.get("_scan_fingerprint") == repo_fp
+                    and cached_graph.get("modules")
+                ):
+                    graph = cached_graph
+            except (OSError, ValueError):
+                graph = None
+
+        if graph is None:
+            await emit("scanner", f"[AST] Khởi chạy Tree-sitter scanner trên repos/{base_project}/...")
+            builder = GraphBuilder(root_dir=target_repo_dir)
+            graph = builder.build()
+            graph["_scan_fingerprint"] = repo_fp
+            builder.save_graph(graph_file)
+            # Persist fingerprint alongside saved graph JSON
+            graph_file.write_text(json.dumps(graph, indent=2, ensure_ascii=False), encoding="utf-8")
+        else:
+            await emit("scanner", f"♻ [AST Cache] Tái sử dụng specs/{base_project}/graph.json (repo không đổi, 0s quét lại).")
 
         func_count = graph.get("summary", {}).get("total_functions", 0) or sum(len(m.get("functions", [])) for m in graph.get("modules", {}).values())
         ddl_tables = list(graph.get("database", {}).get("tables", {}).keys())
@@ -332,7 +432,9 @@ class AsyncPipelineRunner:
 
         graph_mods = sorted(graph.get("modules", {}).keys())
         graph_deps = {m: set(graph["modules"][m].get("dependencies", [])) & set(graph_mods) for m in graph_mods}
-        graph_bc = bounded_context_summary(graph_mods, graph_deps)
+        # Edges an engineer put under contract (cli.py contract) no longer close a cycle: see load_contracts.
+        contracts = load_contracts(project_spec_root)
+        graph_bc = bounded_context_summary(graph_mods, {m: ds - contracts.get(m, set()) for m, ds in graph_deps.items()})
 
         await emit("scanner", f"✔ [Tree-sitter] Đã bóc tách {func_count} hàm và cấu trúc phụ thuộc.")
         await emit("scanner", f"✔ [SQLGlot] Chuẩn hóa DDL: {len(ddl_tables)} bảng ({', '.join(ddl_tables)}).")
@@ -363,9 +465,10 @@ class AsyncPipelineRunner:
         })
 
         slicer = RepomixSlicer(root_dir=target_repo_dir, output_dir=project_slices_dir)
-        # A targeted re-run slices just that module, even if it is not among the largest ones.
+        target_list = _parse_target_modules(target_module)
+        # A targeted single or comma-separated batch run slices only those modules.
         slice_files = slicer.slice_from_graph(
-            graph_file, target_modules=[target_module] if target_module else None, max_modules=max_modules
+            graph_file, target_modules=target_list or None, max_modules=max_modules
         )
 
         for s in slice_files:
@@ -394,26 +497,45 @@ class AsyncPipelineRunner:
         if not modules:
             raise RuntimeError("Stage 3: không có module nào để lập spec.")
         module_deps = {m: set(graph.get("modules", {}).get(m, {}).get("dependencies", [])) for m in modules}
-        # Dependencies first, so a caller's extraction can see the specs of the modules it uses.
-        for mod in build_order(modules, module_deps):
+        # Group into topological waves: dependencies finish before callers, while independent modules
+        # within the same wave extract specs concurrently (max 3 workers) for faster batch runs.
+        ordered_mods = build_order(modules, module_deps)
+        remaining_s3 = set(ordered_mods)
+        done_s3: set[str] = set()
+        extract_waves: list[list[str]] = []
+        while remaining_s3:
+            wave = [m for m in ordered_mods if m in remaining_s3 and (module_deps.get(m, set()) & set(ordered_mods)) <= done_s3]
+            if not wave:
+                wave = [m for m in ordered_mods if m in remaining_s3]
+            extract_waves.append(wave)
+            done_s3.update(wave)
+            remaining_s3 -= set(wave)
+
+        extract_sem = asyncio.Semaphore(3)
+
+        async def _process_spec_module(mod: str) -> None:
             facts = build_facts(graph, mod)
             spec = refresh_spec(project_modules_dir, mod, facts, target_stack)
             if not spec.get("rules_extracted"):
-                await emit("speckit", f"🔎 [Spec] AI đang trích luật nghiệp vụ cho {mod} (kèm file:dòng)...")
-                found = await extract_rules(
-                    mod, target_repo_dir, facts["files"], self.rule_extractors, cwd=project_spec_root,
-                    dependency_context=self._dependency_context(mod, module_deps, project_modules_dir),
-                    checkpoint_path=project_modules_dir / f".extract_ckpt_{mod}.json",
-                )
+                async with extract_sem:
+                    await emit("speckit", f"🔎 [Spec] AI đang trích luật nghiệp vụ cho {mod} (kèm file:dòng)...")
+                    found = await extract_rules(
+                        mod, target_repo_dir, facts["files"], self.rule_extractors, cwd=project_spec_root,
+                        dependency_context=self._dependency_context(mod, module_deps, project_modules_dir),
+                        checkpoint_path=project_modules_dir / f".extract_ckpt_{mod}.json",
+                    )
                 if "error" in found:
                     spec["extraction_error"] = found["error"]
                     await emit("system", f"⚠ [Spec] Không trích được luật cho {mod}: {found['error'][:300]}. Kỹ sư cần tự bổ sung.")
                 else:
                     spec.update(interface=found["interface"], rules=found["rules"], questions=found["questions"],
-                                rules_extracted=True, extracted_by=found["extracted_by"], extraction_chunks=found["chunks"])
+                                rules_extracted=True, extracted_by=found["extracted_by"], extraction_chunks=found["chunks"],
+                                legacy_tests=found.get("legacy_tests", []))
                     spec.pop("extraction_error", None)
                     unverified = sum(1 for r in found["rules"] if not r["source_verified"])
-                    await emit("speckit", f"📄 [Spec] {mod}: {len(found['rules'])} luật ({unverified} trích dẫn không khớp nguồn), {len(found['questions'])} câu hỏi mở")
+                    lt = found.get("legacy_tests", [])
+                    lt_note = f", ghép {len(lt)} file test gốc làm Golden reference" if lt else ""
+                    await emit("speckit", f"📄 [Spec] {mod}: {len(found['rules'])} luật ({unverified} trích dẫn không khớp nguồn), {len(found['questions'])} câu hỏi mở{lt_note}")
             # Re-check every citation each run: engineers edit them, and the legacy repo can change.
             for rule in spec.get("rules", []):
                 rule["source_verified"] = verify_source(rule.get("source", ""), target_repo_dir, facts["files"])
@@ -421,6 +543,9 @@ class AsyncPipelineRunner:
             save_spec(spec_json_path(project_modules_dir, mod), spec)
             if backup:
                 await emit("system", f"⚠ [Spec] spec_{mod}.md đã bị sửa tay: bản sửa được lưu ở {backup.name}. File .md luôn sinh từ {mod}.spec.json, hãy chuyển phần sửa vào JSON (hoặc cli.py answer).")
+
+        for wave in extract_waves:
+            await asyncio.gather(*(_process_spec_module(m) for m in wave))
 
         review = {m: review_state(project_modules_dir, m) for m in modules}
         approved_modules = [m for m in modules if review[m] == APPROVED]
@@ -443,9 +568,8 @@ class AsyncPipelineRunner:
             "title": f"Spec ({len(approved_modules)}/{len(modules)} đã duyệt)"
         })
 
-        target_mod_clean = target_module.strip().lower() if target_module else None
-        if target_mod_clean and target_mod_clean in modules:
-            run_modules = [target_mod_clean] if target_mod_clean in approved_modules else []
+        if target_list:
+            run_modules = [m for m in target_list if m in modules and m in approved_modules]
         else:
             run_modules = approved_modules
         # Dependencies first, so a module's worktree (branched from main) already contains what it uses.
@@ -477,14 +601,14 @@ class AsyncPipelineRunner:
         cli_blocks_init = []
         for idx, mod in enumerate(modules):
             cli_blocks_init.append({
-                "cli_id": f"CLI-0{idx+1}",
+                "cli_id": f"CLI-{idx+1:02d}",
                 "index": idx + 1,
                 "module": mod,
                 "status": "pending",
                 "step_label": "Chờ kích hoạt..."
             })
 
-        await emit("stage", f"Bắt đầu Stage 4: Khởi tạo {len(modules)} Khối CLI AI (Claude → agy dự phòng)", {
+        await emit("stage", f"Bắt đầu Stage 4: Khởi tạo {len(modules)} Khối CLI AI ({' → '.join(n for n, _ in self.agents)})", {
             "stage_index": 4,
             "status": "active",
             "percent": 70,
@@ -504,9 +628,51 @@ class AsyncPipelineRunner:
         # Whole-repo graph, not just this run's modules: a --module run must still see its cycle peers.
         run_bc = graph_bc
 
-        for idx, mod in enumerate(run_modules):
+        def stack_session(m: str) -> dict[str, Any]:
+            sf = project_cli_dir / f"cli_{m}.json"
+            if sf.exists():
+                try:
+                    data = json.loads(sf.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        return data
+                except (OSError, ValueError):
+                    pass
+            return latest_session(project_spec_root, m) or {}
+
+        def is_merged(m: str) -> bool:
+            s = stack_session(m)
+            return s.get("status") == "MERGED" and s.get("spec_sha256") == brief_sha256(project_modules_dir, m)
+
+        # A consumer built against a contract is re-queued once its provider merges, to wire the real code.
+        # Independent modules within the same topological wave run concurrently in isolated git worktrees,
+        # sharing a single `repo_lock` ONLY for fast git worktree add / merge operations on `main`.
+        run_queue, rewired = list(run_modules), set()
+        rewire_next: list[str] = []
+        repo_lock = asyncio.Lock()
+        build_sem = asyncio.Semaphore(max(1, max_parallel))
+        active_running: set[str] = set()
+        running_started_at = datetime.now(UTC).isoformat()
+        completed_counter = 0
+
+        def _sync_running_marker() -> None:
+            marker = running_path(project_spec_root)
+            if active_running:
+                ordered_active = sorted(active_running)
+                marker.write_text(
+                    json.dumps({
+                        "module": ", ".join(ordered_active),
+                        "active_modules": ordered_active,
+                        "started_at": running_started_at,
+                    }),
+                    encoding="utf-8",
+                )
+            else:
+                marker.unlink(missing_ok=True)
+
+        async def _run_one_module(idx: int, mod: str) -> None:
+            nonlocal completed_counter
             orig_idx = modules.index(mod) if mod in modules else idx
-            cli_id = f"CLI-0{orig_idx+1}"
+            cli_id = f"CLI-{orig_idx+1:02d}"
             cap_mod = "".join(part.capitalize() for part in mod.split("_"))
             mod_spec_file = project_modules_dir / f"spec_{mod}.md"
             mod_slice_file = project_slices_dir / f"slice_{mod}.xml"
@@ -550,7 +716,7 @@ class AsyncPipelineRunner:
             elif target_stack == "typescript":
                 cmd_str = (
                     f'{self.agy_cli} -p "Hãy suy luận và phân tích kiến trúc để tái cấu trúc module \'{mod}\' '
-                    f'sang TypeScript / React Native Clean Architecture..." '
+                    f'sang TypeScript (Node / Clean Architecture)..." '
                     f'--mode accept-edits --model {AGENT_MODEL}'
                 )
                 steps_state = [
@@ -690,6 +856,22 @@ class AsyncPipelineRunner:
                     }
                 ]
 
+            # Display the actual configured primary agent command rather than a hardcoded preview.
+            if self.agents:
+                primary_name, primary_cmd = self.agents[0]
+                if primary_name == "claude":
+                    cmd_str = (
+                        f"claude --permission-mode acceptEdits --strict-mcp-config "
+                        f"--model {CLAUDE_MODEL} --effort {CLAUDE_EFFORT} "
+                        f"(retry: {CLAUDE_RETRY_EFFORT} | fallback: agy/{AGENT_MODEL}) -> {mod} [{stack_label}]"
+                    )
+                else:
+                    fallback_note = f" | retry/fallback: claude/{CLAUDE_MODEL}-{CLAUDE_RETRY_EFFORT}" if len(self.agents) > 1 else ""
+                    cmd_str = (
+                        f"{Path(primary_cmd[0]).name} --mode accept-edits --model {AGENT_MODEL}"
+                        f"{fallback_note} -> {mod} [{stack_label}]"
+                    )
+
             # Step 1: Notify UI that this CLI Square Block is now ACTIVE
             await emit("cli_block", f"⚡ [{cli_id}] Kích hoạt tiến trình CLI cho module {mod.upper()}", {
                 "cli_id": cli_id,
@@ -745,11 +927,16 @@ class AsyncPipelineRunner:
                     cached_payload = json.loads(cached_session_file.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     cached_payload = {}
-                # Reuse only if it was built from exactly the spec approved now.
-                if cached_payload.get("status") == "MERGED" and cached_payload.get("spec_sha256") == brief_sha256(project_modules_dir, mod):
+                # Reuse only if it was built from exactly the spec approved now, and no contract it was built
+                # against changed or got its real implementation merged since (then it must be rebuilt/wired).
+                stale_contracts = [p for p, sha in (cached_payload.get("contracts") or {}).items()
+                                   if sha != brief_sha256(project_modules_dir, p) or is_merged(p)]
+                if (cached_payload.get("status") == "MERGED" and not stale_contracts
+                        and cached_payload.get("spec_sha256") == brief_sha256(project_modules_dir, mod)):
                     completed_cli_sessions.append(cached_payload)
+                    completed_counter += 1
                     await emit("cli_block", f"♻ [{cli_id}] {mod.upper()} đã merge ở lần chạy trước, giữ nguyên", cached_payload)
-                    continue
+                    return
 
             # Bounded-Context Gate: cyclic clusters deadlock when built one module at a time.
             # Require the engineer to split a shared contract/interface or merge the cycle before Stage 4.
@@ -767,18 +954,19 @@ class AsyncPipelineRunner:
                 }
                 cached_session_file.write_text(json.dumps(blocked_cycle, ensure_ascii=False, indent=2), encoding="utf-8")
                 completed_cli_sessions.append(blocked_cycle)
+                completed_counter += 1
                 await emit("system", f"⛔ [{cli_id}] [Bounded-Context Gate] {mod.upper()}: {summary}.")
-                continue
+                return
 
             # Don't build on top of a dependency that isn't merged: the agent would re-implement it inside this
             # module (seen with Haiku: juchu grew its own copy of zeikin's tax logic when zeikin failed).
+            # Under contract, an approved provider spec stands in for the merged code (pinned by its hash below).
+            under_contract = {d for d in contracts.get(mod, set()) if review_state(project_modules_dir, d) == APPROVED}
             unmet = sorted(
                 d for d in module_deps.get(mod, set())
-                if d in graph_mods and not (
-                    (s := latest_session(project_spec_root, d) or {}).get("status") == "MERGED"
-                    and s.get("spec_sha256") == brief_sha256(project_modules_dir, d)
-                )
+                if d in graph_mods and d not in under_contract and not is_merged(d)
             )
+            pending_contracts = {d: brief_sha256(project_modules_dir, d) for d in sorted(under_contract) if not is_merged(d)}
             if unmet:
                 blocked = {
                     "cli_id": cli_id, "module": mod, "project": base_project, "target_stack": target_stack,
@@ -788,8 +976,9 @@ class AsyncPipelineRunner:
                 }
                 cached_session_file.write_text(json.dumps(blocked, ensure_ascii=False, indent=2), encoding="utf-8")
                 completed_cli_sessions.append(blocked)
+                completed_counter += 1
                 await emit("system", f"⏸ [{cli_id}] {mod.upper()} chưa build: phụ thuộc chưa merge ({', '.join(unmet)}).")
-                continue
+                return
 
             stack_file_spec = f"{mod}/models.py, {mod}/repository.py, {mod}/service.py, {mod}/tests/test_{mod}.py"
             if target_stack == "rust":
@@ -799,7 +988,7 @@ class AsyncPipelineRunner:
             elif target_stack == "laravel":
                 stack_file_spec = f"app/Models/{cap_mod}.php, app/Http/Controllers/Api/{cap_mod}Controller.php, app/Services/{cap_mod}Service.php, tests/Feature/{cap_mod}ApiTest.php"
             elif target_stack == "typescript":
-                stack_file_spec = f"{mod}/types.ts, {mod}/repository.ts, {mod}/service.ts, {mod}/controller.ts, {mod}/{mod}.test.ts, tsconfig.json"
+                stack_file_spec = f"{mod}/types.ts, {mod}/repository.ts, {mod}/service.ts, {mod}/controller.ts, {mod}/{mod}.test.ts, {mod}/tsconfig.json, {mod}/package.json"
             # The approved plan wins over the default layout: no persistence -> no data-access files.
             approved_spec = load_spec(spec_json_path(project_modules_dir, mod)) or {}
             plan = approved_spec.get("plan", {})
@@ -832,27 +1021,37 @@ class AsyncPipelineRunner:
                 "steps": steps_state
             })
 
-            # The Kanban board shows this module in "AI đang làm" while the marker exists.
-            running_marker = running_path(project_spec_root)
-            running_marker.write_text(json.dumps({"module": mod, "started_at": datetime.now(UTC).isoformat()}), encoding="utf-8")
-            try:
-                build = await build_module(
-                    module=mod,
-                    output_repo=output_clone_dir,
-                    worktrees_root=output_clone_dir.parent / ".worktrees" / clone_folder_name,
-                    agents=self.agents,
-                    spec_path=mod_spec_file,
-                    slice_path=mod_slice_file,
-                    stack=target_stack,
-                    stack_label=stack_label,
-                    file_layout=stack_file_spec,
-                    workspace_root=self.workspace,
-                    on_line=on_agent_line,
-                    acceptance_cases=cases,
-                    dependency_note=self._dependency_note(mod, module_deps, project_modules_dir, completed_cli_sessions),
-                )
-            finally:
-                running_marker.unlink(missing_ok=True)
+            # The Kanban board shows all active modules in "AI đang làm" while markers exist.
+            merged_on_disk = {d for d in module_deps.get(mod, set()) if is_merged(d)}
+            async with build_sem:
+                active_running.add(mod)
+                _sync_running_marker()
+                try:
+                    build = await build_module(
+                        module=mod,
+                        output_repo=output_clone_dir,
+                        worktrees_root=output_clone_dir.parent / ".worktrees" / clone_folder_name,
+                        agents=self.agents,
+                        retry_agents=self._retry_agents_for(),
+                        spec_path=mod_spec_file,
+                        spec_json_path=spec_json_path(project_modules_dir, mod),
+                        slice_path=mod_slice_file,
+                        stack=target_stack,
+                        stack_label=stack_label,
+                        file_layout=stack_file_spec,
+                        workspace_root=self.workspace,
+                        on_line=on_agent_line,
+                        acceptance_cases=cases,
+                        dependency_note=self._dependency_note(
+                            mod, module_deps, project_modules_dir, completed_cli_sessions,
+                            set(pending_contracts), stack=target_stack, merged_names=merged_on_disk,
+                        ),
+                        custom_instructions=custom_instructions,
+                        repo_lock=repo_lock,
+                    )
+                finally:
+                    active_running.discard(mod)
+                    _sync_running_marker()
             gen_files = build.get("preview", {})
             steps_state[3]["status"] = "done" if build["status"] == "MERGED" else "failed"
             steps_state[3]["detail"] = build["summary"]
@@ -860,6 +1059,8 @@ class AsyncPipelineRunner:
             if build["status"] != "MERGED":
                 await emit("system", f"⚠ [{cli_id}] {mod.upper()}: {build['status']} — {build['summary']}. Hoàn tác: {build.get('revert_command') or '-'}")
 
+            used_retry = any(a.get("model_tier") == "retry" for a in build.get("attempts") or [])
+            effort_desc = f"{CLAUDE_EFFORT}→{CLAUDE_RETRY_EFFORT}" if used_retry else CLAUDE_EFFORT
             session_payload = {
                 "cli_id": cli_id,
                 "index": idx + 1,
@@ -870,11 +1071,12 @@ class AsyncPipelineRunner:
                 "status": build["status"],
                 "build": {k: v for k, v in build.items() if k != "preview"},
                 "step_label": step_done_label,
-                "model": f"Claude Code ({CLAUDE_MODEL})" if build.get("agent") == "claude" else f"{AGENT_MODEL} (Google Pro / agy)",
+                "model": f"Claude Code ({CLAUDE_MODEL}, {effort_desc})" if build.get("agent") == "claude" else f"{AGENT_MODEL} (Google Pro / agy)",
                 "command": cmd_str,
                 "context_stats": {
                     "spec_file": f"specs/{base_project}/modules/spec_{mod}.md",
                     "spec_chars": len(spec_text),
+                    "brief_stats": build.get("brief_stats") or {},
                     "slice_file": f"specs/{base_project}/slices/slice_{mod}.xml",
                     "slice_chars": len(slice_text)
                 },
@@ -883,20 +1085,63 @@ class AsyncPipelineRunner:
                 "reasoning_markdown": "\n".join(reasoning_lines),
                 "generated_files": gen_files,
                 "spec_sha256": brief_sha256(project_modules_dir, mod),
+                "contracts": pending_contracts,  # provider -> its spec hash this build coded against
             }
 
             cached_session_file.write_text(json.dumps(session_payload, ensure_ascii=False, indent=2), encoding="utf-8")
             completed_cli_sessions.append(session_payload)
+            if pending_contracts:
+                await emit("system", f"📜 [{cli_id}] {mod.upper()} build theo hợp đồng của {', '.join(pending_contracts)}: "
+                                     "sẽ build lại với code thật khi các module đó merge.")
+            if build["status"] == "MERGED":
+                for s in completed_cli_sessions:
+                    consumer = s.get("module")
+                    if s.get("status") == "MERGED" and mod in (s.get("contracts") or {}) and consumer not in rewired:
+                        rewired.add(consumer)
+                        rewire_next.append(consumer)
+                        await emit("system", f"🔌 {consumer.upper()}: {mod} đã merge → build lại để nối code thật thay cho hợp đồng.")
 
-            prog_pct = 70 + int(((idx + 1) / len(run_modules)) * 16)
+            completed_counter += 1
+            prog_pct = 70 + int((completed_counter / max(1, len(run_queue) + len(rewire_next))) * 16)
             await emit("cli_block", f"✔ [{cli_id}] Hoàn thành module {mod.upper()} ({len(reasoning_lines)} dòng suy luận, {len(gen_files)} files)", session_payload)
             await emit("agy", f"✔ [{cli_id}] Hoàn tất module {mod} ({stack_label}): {', '.join(gen_files.keys())}")
-            await emit("stage", f"Đang chạy Stage 4: Hoàn thành {idx+1}/{len(run_modules)} Khối CLI ({mod.upper()})", {
+            await emit("stage", f"Đang chạy Stage 4: Hoàn thành {completed_counter}/{len(run_queue) + len(rewire_next)} Khối CLI ({mod.upper()})", {
                 "stage_index": 4,
                 "status": "active",
                 "percent": prog_pct
             })
 
+        # Partition run_queue into dependency waves; run each wave concurrently (up to max_parallel worktrees).
+        pending_wave_mods = list(run_queue)
+        done_wave_mods: set[str] = set()
+        global_idx = 0
+        while pending_wave_mods:
+            pending_set = set(pending_wave_mods)
+            wave = [
+                m for m in pending_wave_mods
+                if not ((module_deps.get(m, set()) - contracts.get(m, set())) & (pending_set - done_wave_mods))
+            ]
+            if not wave:
+                wave = [pending_wave_mods[0]]
+            wave_indexed = []
+            for m in wave:
+                wave_indexed.append((global_idx, m))
+                global_idx += 1
+            if len(wave_indexed) > 1 and max_parallel > 1:
+                await emit("system", f"⚡ [Parallel Stage 4] Chạy song song {min(len(wave_indexed), max_parallel)} worktree cho wave ({len(wave_indexed)} module): {', '.join(m for _, m in wave_indexed)}")
+                await asyncio.gather(*(_run_one_module(i, m) for i, m in wave_indexed))
+            else:
+                for i, m in wave_indexed:
+                    await _run_one_module(i, m)
+            done_wave_mods.update(wave)
+            pending_wave_mods = [m for m in pending_wave_mods if m not in done_wave_mods]
+            if not pending_wave_mods and rewire_next:
+                done_wave_mods.difference_update(rewire_next)
+                pending_wave_mods.extend(rewire_next)
+                rewire_next.clear()
+
+        # A consumer wired after its contract provider merged has two sessions: keep the last per module.
+        completed_cli_sessions = list({s["module"]: s for s in completed_cli_sessions}.values())
         merged_count = sum(1 for s in completed_cli_sessions if s.get("status") == "MERGED")
         blocked_count = sum(1 for s in completed_cli_sessions if s.get("status") in ("BLOCKED", "BLOCKED_CYCLE"))
         failed_count = len(completed_cli_sessions) - merged_count - blocked_count
@@ -963,8 +1208,11 @@ class AsyncPipelineRunner:
         # own worktree, but a module merged later can still break one merged earlier (shared files, deps).
         integration_failures = []
         if target_stack in ACCEPTANCE_STACKS:
-            # Every merged module, not just this run's: a targeted re-run of one module can break the others.
-            merged_modules = [m for m in modules if (latest_session(project_spec_root, m) or {}).get("status") == "MERGED"]
+            # Every merged module for this stack, not just this run's: a targeted re-run of one module can break others.
+            all_spec_mods = sorted(
+                set(modules) | {p.name[: -len(".spec.json")] for p in project_modules_dir.glob("*.spec.json")}
+            )
+            merged_modules = [m for m in all_spec_mods if is_merged(m)]
             for mod in merged_modules:
                 cases = acceptance_cases(load_spec(spec_json_path(project_modules_dir, mod)) or {})
                 if not cases:
@@ -1062,6 +1310,31 @@ class AsyncPipelineRunner:
             "gate_report": gate_report.model_dump(),
         }
 
+    def _retry_agents_for(self) -> list[tuple[str, list[str]]] | None:
+        """Derive escalated retry tier from `self.agents` (pstack-models / cross-model retry).
+
+        - When `agy` (Hydrogen XHigh) is primary and `claude` is configured as fallback: Attempt 2+
+          escalates cross-model to `claude` (`opus`, `xhigh`) first, then `agy` second.
+        - When `claude` is primary: Attempt 2+ bumps `--effort` to `CLAUDE_RETRY_EFFORT` (`xhigh`).
+        - When `self.agents` is overridden with fake/custom CLIs in tests: returns None (zero leakage).
+        """
+        escalated: list[tuple[str, list[str]]] = []
+        changed = False
+        for name, cmd in self.agents:
+            new_cmd = list(cmd)
+            if name == "claude" and "--effort" in new_cmd:
+                idx = new_cmd.index("--effort")
+                if idx + 1 < len(new_cmd) and new_cmd[idx + 1] != CLAUDE_RETRY_EFFORT:
+                    new_cmd[idx + 1] = CLAUDE_RETRY_EFFORT
+                    changed = True
+            escalated.append((name, new_cmd))
+        names = [n for n, _ in escalated]
+        if names and names[0] == "agy" and "claude" in names:
+            claude_entry = next(a for a in escalated if a[0] == "claude")
+            others = [a for a in escalated if a[0] != "claude"]
+            return [claude_entry, *others]
+        return escalated if changed else None
+
     def prefer_agents(self, names: list[str]) -> None:
         """Use only these agents, in this order (e.g. ["agy"] or ["agy", "claude"]), for coding and rule extraction."""
         rank = {n: i for i, n in enumerate(names)}
@@ -1084,18 +1357,35 @@ class AsyncPipelineRunner:
 
     @staticmethod
     def _dependency_note(
-        mod: str, module_deps: dict[str, set], modules_dir: Path, sessions: list[dict[str, Any]]
+        mod: str, module_deps: dict[str, set], modules_dir: Path, sessions: list[dict[str, Any]],
+        contracts: set[str] = frozenset(),
+        stack: str = "python",
+        merged_names: set[str] | None = None,
     ) -> str:
-        """Tell the agent which migrated modules to reuse (and through which interface) instead of re-writing them."""
+        """Tell the agent which migrated modules to reuse (and through which interface) instead of re-writing them.
+
+        `contracts`: providers not migrated yet that this module is built against, from their approved spec.
+        """
         deps = sorted(module_deps.get(mod, set()))
         if not deps:
             return ""
-        merged = {s.get("module") for s in sessions if s.get("status") == "MERGED"}
+        merged = {s.get("module") for s in sessions if s.get("status") == "MERGED"} | (merged_names or set())
         lines = [f"This module depends on other legacy modules: {', '.join(deps)}."]
         for dep in deps:
             interface = (load_spec(spec_json_path(modules_dir, dep)) or {}).get("interface", [])
-            calls = "; ".join(f"from {dep} import {i['name']}({', '.join(i.get('params', []))})" for i in interface)
-            if dep in merged:
+            if stack == "typescript":
+                calls = "; ".join(f'import {{ {i["name"]} }} from "../{dep}/controller.ts" ({", ".join(i.get("params", []))})' for i in interface)
+            elif stack in ("rust", "golang", "laravel"):
+                calls = "; ".join(f"{dep}::{i['name']}({', '.join(i.get('params', []))})" for i in interface)
+            else:
+                calls = "; ".join(f"from {dep} import {i['name']}({', '.join(i.get('params', []))})" for i in interface)
+            if dep in contracts:
+                lines.append(
+                    f"- `{dep}` is NOT migrated yet but its spec is approved: depend on it only through a port "
+                    f"(an interface in this module with exactly these operations), inject it, and use a stub that "
+                    f"follows the contract in this module's tests. It will be wired to the real `{dep}` later.\n"
+                    + contract_text(modules_dir, dep))
+            elif dep in merged:
                 lines.append(f"- `{dep}` is already migrated in this directory: import and reuse it ({calls or 'see its package'}), do not re-implement it.")
             else:
                 lines.append(f"- `{dep}` is NOT migrated yet: keep the dependency behind a small interface ({calls or 'as the legacy code uses it'}) so it can be wired later.")

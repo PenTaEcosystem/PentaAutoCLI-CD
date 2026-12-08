@@ -24,6 +24,7 @@ Usage Examples:
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
@@ -65,6 +66,8 @@ async def run_pipeline_cli(
     custom_instructions: str = "",
     max_modules: int = 15,
     agents: list | None = None,
+    force_rescan: bool = False,
+    max_parallel: int = 3,
 ):
     runner = AsyncPipelineRunner(workspace_root=WORKSPACE_ROOT)
     if agents:
@@ -128,6 +131,8 @@ async def run_pipeline_cli(
             custom_instructions=custom_instructions,
             target_module=target_module or None,
             max_modules=max_modules,
+            force_rescan=force_rescan,
+            max_parallel=max_parallel,
         )
     finally:
         await event_queue.put(None)
@@ -144,13 +149,18 @@ def inspect_project(project: str):
     import json
 
     from engine.core.module_splitter import bounded_context_summary
+    from engine.spec_generator.spec_store import load_contracts
 
     data = json.loads(graph_file.read_text(encoding="utf-8"))
     summary = data.get("summary", {})
     modules = data.get("modules", {})
     tables = data.get("database", {}).get("tables", {})
     mod_names = sorted(modules.keys())
-    bc = bounded_context_summary(mod_names, {m: set(modules[m].get("dependencies", [])) & set(mod_names) for m in mod_names})
+    contracts = load_contracts(specs_dir)
+    bc = bounded_context_summary(
+        mod_names,
+        {m: (set(modules[m].get("dependencies", [])) & set(mod_names)) - contracts.get(m, set()) for m in mod_names},
+    )
 
     print_banner(f"HỒ SƠ BOUNDED CONTEXT: {project.upper()}", "Phân tích tĩnh Tree-sitter, SQLGlot & Đồ thị DAG")
     print(f"{Colors.BOLD}Thống Kê Tổng Quan:{Colors.RESET}")
@@ -244,6 +254,19 @@ def split_cli(repo: str, show_files: bool = False) -> int:
                 print(f"{'':<6}- {f}")
     print(f"\n{Colors.BOLD}Module trộn nhiều đơn vị gốc:{Colors.RESET} {r['mixed_modules'] or 'không có ✔'}")
     print(f"{Colors.BOLD}Module nhỏ (≤2 file, cân nhắc gộp):{Colors.RESET} {r['tiny_modules'] or 'không có'}")
+    for new, olds in r["merged_cycles"].items():
+        print(f"{Colors.CYAN}Gộp vòng do chính bộ chia tạo ra: {', '.join(olds)} → {new}{Colors.RESET}")
+    if r["dropped_dependencies"]:
+        print(f"{Colors.YELLOW}Bỏ {len(r['dropped_dependencies'])} phụ thuộc đoán theo tên mà manifest/_inherit không chứng minh"
+              f"{'' if show_files else ' (xem hết: --files)'}:{Colors.RESET}")
+        for d in r["dropped_dependencies"][: None if show_files else 8]:
+            print(f"{'':<6}- {d['from']} → {d['to']}: {d['reason']}")
+    for cycle in sorted({c["cycle"] for c in r["cut_suggestions"]}):
+        cuts = [c for c in r["cut_suggestions"] if c["cycle"] == cycle]
+        print(f"{Colors.YELLOW}Vòng #{cycle}: cắt {len(cuts)} phụ thuộc ({sum(c['refs'] for c in cuts)} chỗ tham chiếu) là sạch DAG"
+              f" — tách interface hoặc dời code dùng chung{'' if show_files else ' (xem hết: --files)'}:{Colors.RESET}")
+        for c in cuts[: None if show_files else 8]:
+            print(f"{'':<6}- {c['from']} → {c['to']} ({c['refs']} chỗ)")
     for d in r["dependency_check"]:
         if d["found_not_declared"] or d["declared_not_found"]:
             print(f"{Colors.YELLOW}Phụ thuộc {d['unit']}: manifest khai báo {d['declared']} · tìm thấy thêm {d['found_not_declared']} · thiếu {d['declared_not_found']}{Colors.RESET}")
@@ -258,6 +281,7 @@ def approve_cli(project: str, modules: list, approve_all: bool, approved_by: str
         open_questions,
         review_state,
         spec_json_path,
+        uncovered_interfaces,
     )
 
     mdir = WORKSPACE_ROOT / "specs" / project / "modules"
@@ -277,6 +301,12 @@ def approve_cli(project: str, modules: list, approve_all: bool, approved_by: str
             print(f"{Colors.YELLOW}⚠ {mod}: spec chưa có luật nghiệp vụ nào.{Colors.RESET}")
         if unverified:
             print(f"{Colors.YELLOW}⚠ {mod}: trích dẫn chưa khớp nguồn: {', '.join(unverified)}{Colors.RESET}")
+        uncovered = uncovered_interfaces(spec)
+        if uncovered:
+            print(
+                f"{Colors.YELLOW}⚠ {mod}: các hàm interface chưa có ca acceptance nào (nguy cơ lọt stub): "
+                f"{', '.join(uncovered)}{Colors.RESET}"
+            )
         pending = open_questions(spec)
         try:
             approve(mdir, mod, approved_by, force=force)
@@ -307,12 +337,27 @@ def main():
     run_parser.add_argument("--repo", "-r", required=True, help="Path to source repository (e.g. repos/demo_multi)")
     run_parser.add_argument("--stack", "-s", default="python", choices=["python", "rust", "golang", "typescript", "laravel"], help="Target architecture stack (default: python)")
     run_parser.add_argument("--project", "-p", default="", help="Custom output project name")
-    run_parser.add_argument("--module", "-m", default="", help="Rerun only a single module incrementally")
+    run_parser.add_argument("--module", "-m", default="", help="Single module or comma-separated batch (e.g. mod_a,mod_b)")
     run_parser.add_argument("--max-modules", type=int, default=15, help="Modules to process in auto mode, largest first (0 = all)")
-    run_parser.add_argument("--mock", action="store_true", help="Run fast mock simulation instead of live AI CLI")
+    run_parser.add_argument("--force-rebuild", action="store_true", help="Rebuild modules even if already MERGED for the same spec")
+    run_parser.add_argument("--force-rescan", action="store_true", help="Bypass Stage 1 graph.json cache and re-scan the entire repo")
+    run_parser.add_argument("--parallel", type=int, default=3, help="Max concurrent isolated worktrees per DAG wave in Stage 4 (default: 3)")
+    run_parser.add_argument("--mock", action="store_true", help="Deprecated alias: reuse already-MERGED modules (now the default)")
     run_parser.add_argument("--instruction", "-i", default="", help="Custom architectural instruction for AI CLI")
     run_parser.add_argument("--agent", "-a", action="append", choices=["claude", "agy"],
-                            help="Use only these AI CLIs, in order (repeatable, e.g. -a agy). Default: claude → agy")
+                            help="Use only these AI CLIs, in order (repeatable, e.g. -a agy). Default: agy → claude")
+
+    # Subcommand: plan
+    plan_parser = subparsers.add_parser("plan", help="Generate a 3-stage modernization plan & minimum-cut SCC suggestions (0 token)")
+    plan_parser.add_argument("--project", "-p", required=True, help="Project name (e.g. chatwoot)")
+    plan_parser.add_argument("--stack", "-s", default="typescript", help="Target stack for merged-status lookup")
+    plan_parser.add_argument("--repo", "-r", default="", help="Optional source repo path for legacy test counting")
+    plan_parser.add_argument("--json", action="store_true", help="Output plan as JSON")
+
+    # Subcommand: shell
+    shell_parser = subparsers.add_parser("shell", help="Generate deterministic Stage 3 App Shell & DDL Schema Registry (0 token)")
+    shell_parser.add_argument("--project", "-p", required=True, help="Project name (e.g. chatwoot)")
+    shell_parser.add_argument("--stack", "-s", default="typescript", choices=["typescript"], help="Target stack (currently typescript)")
 
     # Subcommand: inspect
     inspect_parser = subparsers.add_parser("inspect", help="Inspect discovered modules, bounded-context DAG status and AST graph")
@@ -348,8 +393,62 @@ def main():
     answer_parser.add_argument("--q", type=int, required=True, help="Question number (1-based, as listed by approve)")
     answer_parser.add_argument("--text", required=True, help="The decision")
 
+    # Subcommand: contract
+    contract_parser = subparsers.add_parser(
+        "contract", help="Cut a real dependency cycle: let a module be built against another module's approved spec")
+    contract_parser.add_argument("--project", "-p", required=True, help="Project name")
+    contract_parser.add_argument("--from", dest="consumer", help="Module that uses the other one (consumer)")
+    contract_parser.add_argument("--to", dest="provider", help="Module it may use under contract (provider)")
+    contract_parser.add_argument("--suggested", action="store_true",
+                                 help="Accept the cut suggestions of the last scan (specs/<project>/graph.json)")
+    contract_parser.add_argument("--cycle", type=int, default=0, help="With --suggested: only this cycle number")
+    contract_parser.add_argument("--by", default=os.environ.get("USERNAME") or os.environ.get("USER") or "engineer",
+                                 help="Engineer name recorded with the contract")
+
     args = parser.parse_args()
 
+    if args.command == "shell":
+        from engine.pipeline.app_shell_generator import generate_typescript_app_shell
+        proj_dir = WORKSPACE_ROOT / "specs" / args.project
+        out_dir = proj_dir / "output" / f"{args.project}_ts"
+        info = generate_typescript_app_shell(proj_dir, out_dir, stack=args.stack)
+        print(
+            f"{Colors.GREEN}✔ Đã sinh Stage 3 App Shell tại {info['shell_dir']}: "
+            f"{info['ddl_tables']} bảng DDL, {info['merged_modules']} module đã nối dây ({len(info['files'])} file).{Colors.RESET}"
+        )
+        sys.exit(0)
+    if args.command == "plan":
+        from engine.pipeline.stage_planner import format_stage_plan, plan_stages
+        proj_dir = WORKSPACE_ROOT / "specs" / args.project
+        repo_dir = (
+            (Path(args.repo) if Path(args.repo).is_absolute() else WORKSPACE_ROOT / args.repo)
+            if args.repo
+            else (WORKSPACE_ROOT / "repos" / args.project)
+        )
+        plan = plan_stages(proj_dir, repo_dir=repo_dir if repo_dir.is_dir() else None, stack=args.stack)
+        if args.json:
+            print(json.dumps(plan, indent=2, ensure_ascii=False))
+        else:
+            print(format_stage_plan(plan))
+        sys.exit(0)
+    if args.command == "contract":
+        from engine.spec_generator.spec_store import add_contracts, load_contracts
+        root = WORKSPACE_ROOT / "specs" / args.project
+        if args.suggested:
+            graph_file = root / "graph.json"
+            if not graph_file.exists():
+                parser.error(f"contract --suggested: chưa có {graph_file}, chạy `cli.py run` (Stage 0-3) trước")
+            cuts = json.loads(graph_file.read_text(encoding="utf-8")).get("cut_suggestions", [])
+            pairs = [(c["from"], c["to"]) for c in cuts if not args.cycle or c["cycle"] == args.cycle]
+        elif args.consumer and args.provider:
+            pairs = [(args.consumer, args.provider)]
+        else:
+            parser.error("contract: cần --from <module> --to <module>, hoặc --suggested")
+        added = add_contracts(root, pairs, args.by)
+        total = sum(len(v) for v in load_contracts(root).values())
+        print(f"{Colors.GREEN}✔ Ghi {added} hợp đồng mới ({total} tổng) vào {root / 'contracts.json'}.{Colors.RESET}")
+        print("  Module bên dùng được build khi spec bên cung cấp đã duyệt; tự build lại với code thật khi bên cung cấp merge.")
+        sys.exit(0)
     if args.command == "run":
         target_label = args.module.upper() if args.module else "TOÀN BỘ HỆ THỐNG"
         print_banner(
@@ -363,9 +462,11 @@ def main():
                 project_name=args.project,
                 target_module=args.module,
                 max_modules=args.max_modules,
-                force_live_cli=not args.mock,
+                force_live_cli=args.force_rebuild and not args.mock,
                 custom_instructions=args.instruction,
                 agents=args.agent,
+                force_rescan=args.force_rescan,
+                max_parallel=args.parallel,
             )
         )
     elif args.command == "inspect":
@@ -393,7 +494,7 @@ def main():
 
 
 if __name__ == "__main__":
-    # Piped/redirected output on Windows falls back to the ANSI code page (e.g. cp1258), which can't print the banner.
+    # Piped/redirected output on Windows falls back to the ANSI code page (e.g. cp1258) and block-buffers 4KB.
     for stream in (sys.stdout, sys.stderr):
-        stream.reconfigure(encoding="utf-8", errors="replace")
+        stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
     main()

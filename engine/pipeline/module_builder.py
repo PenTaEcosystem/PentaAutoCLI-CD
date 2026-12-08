@@ -10,6 +10,7 @@ Nothing reaches main unless the gate passed, so reverting a module never touches
 """
 
 import asyncio
+import json
 import os
 import shutil
 import stat
@@ -19,13 +20,18 @@ from typing import Any
 
 from engine.hooks.acceptance import entry_contract, run_suite, write_suite
 from engine.hooks.pre_ci_gate import GateStatus, PreCIGateRunner
+from engine.spec_generator.spec_store import load_spec, render_agent_brief_json
 
 MAX_FIX_ROUNDS = 3
 AGENT_TIMEOUT_S = 1800
 MAX_FEEDBACK_CHARS = 6000  # Windows caps a command line at ~32K chars
 MAX_PREVIEW_FILES = 20
 GIT_IDENTITY = ["-c", "user.name=PentaAutoCLI", "-c", "user.email=pentaautocli@localhost"]
-OUTPUT_GITIGNORE = ["__pycache__/", "*.pyc", ".pytest_cache/", ".pytest_tmp/", ".ruff_cache/", "target/", "node_modules/", "*.exe"]
+OUTPUT_GITIGNORE = [
+    "__pycache__/", "*.pyc", ".pytest_cache/", ".pytest_tmp/", ".ruff_cache/",
+    "target/", "node_modules/", "*.exe", ".biome/", "coverage/", "dist/", "*.tsbuildinfo",
+]
+OUTPUT_GITATTRIBUTES = "* text=auto eol=lf\n"
 GATE_STACKS = {"python", "fastapi", "refactor", "typescript", "rust", "golang", "laravel"}
 
 LineSink = Callable[[str], Awaitable[None]]
@@ -74,13 +80,19 @@ async def ensure_output_repo(repo_dir: Path) -> None:
 
 
 def _write_gitignore(repo_dir: Path) -> bool:
-    """Ensure build/test caches are never committed. True when .gitignore changed."""
+    """Ensure build/test caches are ignored and LF line endings stay consistent across Windows/Linux."""
+    changed = False
     path = repo_dir / ".gitignore"
     current = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
     missing = [p for p in OUTPUT_GITIGNORE if p not in current]
     if missing:
-        path.write_text("\n".join(current + missing) + "\n", encoding="utf-8")
-    return bool(missing)
+        path.write_text("\n".join(current + missing) + "\n", encoding="utf-8", newline="\n")
+        changed = True
+    attr_path = repo_dir / ".gitattributes"
+    if not attr_path.exists() or "eol=lf" not in attr_path.read_text(encoding="utf-8"):
+        attr_path.write_text(OUTPUT_GITATTRIBUTES, encoding="utf-8", newline="\n")
+        changed = True
+    return changed
 
 
 async def discard_worktree(repo_dir: Path, worktree: Path, branch: str) -> None:
@@ -91,9 +103,37 @@ async def discard_worktree(repo_dir: Path, worktree: Path, branch: str) -> None:
     await git(repo_dir, "branch", "-D", branch)
 
 
-def _prepare_readonly_context(context_dir: Path, spec_src: Path, slice_src: Path) -> tuple[Path, Path, list[str]]:
-    """Keep only read-only spec/slice copies in context_dir; return any stray files written there."""
-    allowed = {spec_src.name, slice_src.name}
+PROMPT_FILE = "AGENT_PROMPT.md"
+# A prompt rides on the agent's command line. Measured: Windows caps the whole line at 32,767 chars (WinError 206,
+# raised as FileNotFoundError: it looked like "agent not found"); Linux caps one argument at 131,072 bytes, only
+# ~43K chars of Japanese/Vietnamese text. Above this, the prompt goes to a file the agent reads, on every OS.
+MAX_INLINE_PROMPT_BYTES = 20000
+
+
+def spill_prompt(prompt: str, context_dir: Path) -> str:
+    """The prompt itself when it fits a command line, else a one-line pointer to a read-only copy in context_dir."""
+    if len(prompt.encode("utf-8")) <= MAX_INLINE_PROMPT_BYTES:
+        return prompt
+    path = context_dir / PROMPT_FILE
+    path.write_text(prompt, encoding="utf-8")
+    os.chmod(path, stat.S_IREAD)
+    return (f"Your full task is too long for a command line. Read ALL of it from {path} (read-only) "
+            "and follow every instruction in it exactly.")
+
+
+def _prepare_readonly_context(
+    context_dir: Path,
+    spec_src: Path,
+    slice_src: Path,
+    spec_json_src: Path | None = None,
+) -> tuple[Path, Path, list[str], dict[str, Any]]:
+    """Keep only read-only spec/slice copies in context_dir; return any stray files written there.
+
+    When an approved `<module>.spec.json` is supplied, renders a slim machine-readable `brief_<module>.json`
+    instead of duplicating verbose Markdown into the coding agent's context window.
+    """
+    brief_name = f"brief_{spec_json_src.name[:-len('.spec.json')]}.json" if spec_json_src else spec_src.name
+    allowed = {spec_src.name, brief_name, slice_src.name, PROMPT_FILE}
     stray = (
         [p.relative_to(context_dir).as_posix() for p in context_dir.rglob("*") if p.is_file() and p.name not in allowed]
         if context_dir.exists()
@@ -101,16 +141,49 @@ def _prepare_readonly_context(context_dir: Path, spec_src: Path, slice_src: Path
     )
     force_rmtree(context_dir)
     context_dir.mkdir(parents=True, exist_ok=True)
-    spec_copy = Path(shutil.copy2(spec_src, context_dir / spec_src.name))
+    legacy_md_bytes = spec_src.stat().st_size if spec_src.exists() else 0
+    spec_data = load_spec(spec_json_src) if spec_json_src and spec_json_src.exists() else None
+    if spec_data is not None:
+        spec_copy = context_dir / brief_name
+        brief_text = render_agent_brief_json(spec_data)
+        spec_copy.write_text(brief_text, encoding="utf-8")
+        brief_bytes = len(brief_text.encode("utf-8"))
+    else:
+        spec_copy = Path(shutil.copy2(spec_src, context_dir / spec_src.name))
+        brief_bytes = spec_copy.stat().st_size
     slice_copy = Path(shutil.copy2(slice_src, context_dir / slice_src.name))
     for path in (spec_copy, slice_copy):
         os.chmod(path, stat.S_IREAD)
-    return spec_copy, slice_copy, stray
+    saved_pct = round((1 - brief_bytes / legacy_md_bytes) * 100, 1) if legacy_md_bytes > 0 else 0.0
+    stats = {
+        "brief_file": spec_copy.name,
+        "brief_bytes": brief_bytes,
+        "legacy_md_bytes": legacy_md_bytes,
+        "saved_pct": saved_pct,
+    }
+    return spec_copy, slice_copy, stray, stats
 
 
 def _has_code_files(worktree: Path) -> bool:
-    """True when the worktree holds generated/existing source files (not just .gitignore)."""
-    return any(p.is_file() and p.name != ".gitignore" and ".git" not in p.parts for p in worktree.rglob("*"))
+    """True when the worktree holds generated/existing source files (not just repo dotfiles)."""
+    return any(
+        p.is_file() and p.name not in {".gitignore", ".gitattributes"} and ".git" not in p.parts
+        for p in worktree.rglob("*")
+    )
+
+
+def _workbench_ts_packages(workspace_root: Path | None) -> list[str]:
+    if not workspace_root:
+        return []
+    pkg = workspace_root / "package.json"
+    if not pkg.is_file():
+        return []
+    try:
+        data = json.loads(pkg.read_text(encoding="utf-8"))
+        deps = data.get("dependencies") or {}
+        return sorted(str(k) for k in deps) if isinstance(deps, dict) else []
+    except (OSError, ValueError):
+        return []
 
 
 def build_prompt(
@@ -120,6 +193,8 @@ def build_prompt(
     stack: str = "python",
     worktree_dir: Path | None = None,
     context_dir: Path | None = None,
+    custom_instructions: str = "",
+    preinstalled_packages: Sequence[str] = (),
 ) -> str:
     cwd_hint = f" ({worktree_dir})" if worktree_dir else ""
     readonly_note = (
@@ -139,9 +214,23 @@ def build_prompt(
         f"including the `{module}/` sub-folder where the layout shows one.\n"
         "Rules: keep every business rule, validation and data relation from the legacy code; keep the "
         "domain meaning of Japanese or other non-English identifiers and comments; write real unit tests "
-        "that exercise those rules; no placeholders, TODO stubs, NotImplementedError, eval/exec, "
-        "console.log or hardcoded secrets."
+        "that exercise those rules; no placeholders, TODO stubs, unavailable errors, NotImplementedError, "
+        "eval/exec, console.log or hardcoded secrets; do NOT create unsolicited Markdown files "
+        "(README.md, NOTES.md, SUMMARY.md, etc. — Gate 0 blocks *.md files in the output repo)."
     )
+    if stack == "typescript":
+        pkg_hint = ", ".join(f"`{p}`" for p in preinstalled_packages) or "`markdown-it`, `markdown-it-link-attributes`"
+        prompt += (
+            f"\nTypeScript rules: keep `{module}/tsconfig.json` and `{module}/package.json` "
+            '(`{"type": "module"}`) inside `' + f"{module}/` (never at repo root, so multiple modules never "
+            "collide). Prefer Node built-ins (`node:test`, `node:assert/strict`, `node:readline`, etc.); "
+            f"packages pre-installed in the workbench ({pkg_hint}) may be imported directly when required by "
+            f"the spec/legacy code and listed in `{module}/package.json` `dependencies`. Do NOT run `npm install` "
+            "or commit `node_modules`/`package-lock.json` (`tsc` and `@types/node` are already provided by the "
+            "workbench). Use LF line endings. Never throw 'unavailable' stubs or leave spec rules unimplemented. "
+            'Keep functions modular (cognitive complexity <= 15) and add `"types": ["node"]` in `tsconfig.json` '
+            "compilerOptions. Unit tests must pass under `node --experimental-strip-types --test`."
+        )
     if has_acceptance:
         prompt += (
             "\nImplement the spec's 'Public interface' exactly: the pipeline runs acceptance tests built from "
@@ -149,12 +238,15 @@ def build_prompt(
         )
     if dependency_note:
         prompt += "\n" + dependency_note
+    if custom_instructions and custom_instructions.strip():
+        prompt += "\nAdditional architectural instructions (binding):\n" + custom_instructions.strip()
     if feedback:
         target_note = f"Target worktree to edit in place: {worktree_dir}\n" if worktree_dir else ""
         prompt += (
             "\n\nVerification FAILED on the files currently in the target worktree.\n"
             + target_note
-            + "Fix every issue below directly inside the target worktree:\n"
+            + "Diagnose and fix the root cause directly inside the target worktree (never add placeholder "
+            "stubs, suppress errors, or weaken checks):\n"
             + feedback[:MAX_FEEDBACK_CHARS]
         )
     return prompt
@@ -220,6 +312,10 @@ async def build_module(
     on_line: LineSink,
     acceptance_cases: list[dict[str, Any]] | None = None,  # None: stack has no acceptance runner
     dependency_note: str = "",
+    custom_instructions: str = "",
+    retry_agents: Sequence[tuple[str, Sequence[str]]] | None = None,
+    spec_json_path: Path | None = None,
+    repo_lock: asyncio.Lock | None = None,
 ) -> dict[str, Any]:
     branch = f"ai/{module}"
     # Never name the worktree folder after the module: an agent standing in ".../zeikin/" reads
@@ -233,6 +329,7 @@ async def build_module(
     agent_used = None
     acceptance = None if acceptance_cases is not None else "SKIPPED: no acceptance runner for this stack"
     acceptance_results: dict[str, str] = {}  # spec case id (R2#1) -> passed / failed, from the latest run
+    brief_stats: dict[str, Any] = {}
 
     def result(status: str, summary: str, files: list[str], attempts: list[dict[str, Any]]) -> dict[str, Any]:
         return {
@@ -246,25 +343,35 @@ async def build_module(
             "revert_command": revert_cmd if status != "MERGED" else None,
             "changed_files": files,
             "attempts": attempts,
+            "brief_stats": brief_stats,
         }
 
     for required in (spec_path, slice_path):
         if not required.exists():
             return result("MISSING_CONTEXT", f"Missing {required.name}: cannot brief the agent", [], [])
 
-    await ensure_output_repo(output_repo)
+    lock = repo_lock or asyncio.Lock()
     worktrees_root.mkdir(parents=True, exist_ok=True)
     # The agent gets read-only copies: with write access to specs/ it could edit the approved spec it is graded on,
     # and naming it .readonly-context-* distinguishes it clearly from the wt-<module> target worktree.
     orig_spec_path, orig_slice_path = spec_path, slice_path
     context_dir = worktrees_root / f".readonly-context-{module}"
-    spec_path, slice_path, _ = _prepare_readonly_context(context_dir, orig_spec_path, orig_slice_path)
-    agents = [(name, [*cmd, "--add-dir", str(context_dir)]) for name, cmd in agents]
-    await discard_worktree(output_repo, worktree, branch)  # a re-run of a module starts clean
-    rc, out = await git(output_repo, "worktree", "add", "-b", branch, str(worktree))
-    if rc:
-        force_rmtree(context_dir)
-        raise RuntimeError(f"git worktree add failed: {out}")
+    spec_path, slice_path, _, brief_stats = _prepare_readonly_context(
+        context_dir, orig_spec_path, orig_slice_path, spec_json_path
+    )
+    primary_agents = [(name, [*cmd, "--add-dir", str(context_dir)]) for name, cmd in agents]
+    escalated_agents = (
+        [(name, [*cmd, "--add-dir", str(context_dir)]) for name, cmd in retry_agents]
+        if retry_agents
+        else primary_agents
+    )
+    async with lock:
+        await ensure_output_repo(output_repo)
+        await discard_worktree(output_repo, worktree, branch)  # a re-run of a module starts clean
+        rc, out = await git(output_repo, "worktree", "add", "-b", branch, str(worktree))
+        if rc:
+            force_rmtree(context_dir)
+            raise RuntimeError(f"git worktree add failed: {out}")
 
     # Outside the worktree and the agent's --add-dir: the agent cannot read or edit the cases it is judged by.
     suite_dir = worktrees_root / f".acceptance-{module}"
@@ -280,17 +387,27 @@ async def build_module(
 
     try:
         for attempt in range(1, total + 1):
-            spec_path, slice_path, _ = _prepare_readonly_context(context_dir, orig_spec_path, orig_slice_path)
-            await on_line(f"[agent] attempt {attempt}/{total}")
+            spec_path, slice_path, _, brief_stats = _prepare_readonly_context(
+                context_dir, orig_spec_path, orig_slice_path, spec_json_path
+            )
+            use_retry_tier = attempt >= 2 and retry_agents is not None
+            active_agents = escalated_agents if use_retry_tier else primary_agents
+            tier_label = "retry" if use_retry_tier else "primary"
+            if use_retry_tier:
+                await on_line(f"[agent] attempt {attempt}/{total} (escalated retry tier)")
+            else:
+                await on_line(f"[agent] attempt {attempt}/{total}")
             prompt = build_prompt(
                 module, stack_label, file_layout, spec_path, slice_path, feedback,
                 has_acceptance=bool(acceptance_cases), dependency_note=dependency_note, stack=stack,
-                worktree_dir=worktree, context_dir=context_dir,
+                worktree_dir=worktree, context_dir=context_dir, custom_instructions=custom_instructions,
+                preinstalled_packages=_workbench_ts_packages(workspace_root) if stack == "typescript" else (),
             )
+            prompt = spill_prompt(prompt, context_dir)
             # Agents in priority order: the next one takes over when one is missing or dies without writing
-            # anything (quota, rate limit, auth). Gate failures are not a reason to switch agents.
+            # anything (quota, rate limit, auth). Gate failures escalate tier rather than blindly switching vendors.
             agent_rc, agent_used = None, None
-            for name, cmd in agents:
+            for name, cmd in active_agents:
                 before = await _worktree_patch(worktree)
                 try:
                     agent_rc = await run_agent(cmd, prompt, worktree, on_line)
@@ -304,7 +421,9 @@ async def build_module(
                 await on_line(f"[agent] {name} exited {agent_rc} without writing files, trying next agent")
             if agent_used is None:
                 return result("AGENT_MISSING", "No AI CLI found (claude / agy)", [], attempts)
-            _, _, stray_in_context = _prepare_readonly_context(context_dir, orig_spec_path, orig_slice_path)
+            _, _, stray_in_context, _ = _prepare_readonly_context(
+                context_dir, orig_spec_path, orig_slice_path, spec_json_path
+            )
             files = await _changed_files(worktree)
 
             # No change is fine when source files already exist in the worktree (a re-run after a merge).
@@ -319,11 +438,17 @@ async def build_module(
                     f"No module files were created inside target worktree '{worktree}'.{stray_note} "
                     f"Create every file in '{worktree}' (CURRENT working directory), never inside '{context_dir}'."
                 )
-                attempts.append({"attempt": attempt, "agent": agent_used, "agent_rc": agent_rc, "gate": "NO_FILES"})
+                attempts.append({
+                    "attempt": attempt, "agent": agent_used, "model_tier": tier_label,
+                    "agent_rc": agent_rc, "gate": "NO_FILES",
+                })
                 await on_line("[gate] no files written by the agent")
                 continue
 
-            report = await asyncio.to_thread(gate.run, worktree, gate_stack)
+            # Run safe formatting/import auto-fix before strict gate verification so whitespace/CRLF/import-order
+            # diffs never waste AI self-healing rounds; re-stage afterward so formatted files enter the commit.
+            report = await asyncio.to_thread(gate.run, worktree, gate_stack, True)
+            files = await _changed_files(worktree)
             gate_2 = next(g for g in report.gates if g.gate_id == "gate_2")
             # A module with no compiler/test run is unverified, not passed.
             gate_ok = report.overall_status == "PASS" and gate_2.status == GateStatus.PASS
@@ -334,6 +459,7 @@ async def build_module(
             attempts.append({
                 "attempt": attempt,
                 "agent": agent_used,
+                "model_tier": tier_label,
                 "agent_rc": agent_rc,
                 "gate": "PASS" if gate_ok else "FAIL",
                 "acceptance": acceptance if gate_ok else "not run (gate failed)",
@@ -346,18 +472,20 @@ async def build_module(
             )
 
             if passed and not files:
-                await discard_worktree(output_repo, worktree, branch)
+                async with lock:
+                    await discard_worktree(output_repo, worktree, branch)
                 return result("MERGED", "No changes needed: the code on main already passes gate + spec acceptance", [], attempts)
             if passed:
                 rc, out = await git(worktree, "commit", "-m", f"feat({module}): migrate to {stack_label}")
                 if rc:
                     return result("NEEDS_HUMAN_REVIEW", f"commit failed: {out[-500:]}", files, attempts)
-                rc, out = await git(output_repo, "merge", "--no-ff", "-m", f"merge: {module} ({stack_label})", branch)
-                if rc:
-                    await git(output_repo, "merge", "--abort")
-                    return result("NEEDS_HUMAN_REVIEW", f"merge conflict with main: {out[-500:]}", files, attempts)
-                preview = _preview(output_repo, files)
-                await discard_worktree(output_repo, worktree, branch)
+                async with lock:
+                    rc, out = await git(output_repo, "merge", "--no-ff", "-m", f"merge: {module} ({stack_label})", branch)
+                    if rc:
+                        await git(output_repo, "merge", "--abort")
+                        return result("NEEDS_HUMAN_REVIEW", f"merge conflict with main: {out[-500:]}", files, attempts)
+                    preview = _preview(output_repo, files)
+                    await discard_worktree(output_repo, worktree, branch)
                 res = result("MERGED", f"Gate + spec acceptance PASS after {attempt} attempt(s); merged {len(files)} file(s)", files, attempts)
                 res["preview"] = preview
                 return res

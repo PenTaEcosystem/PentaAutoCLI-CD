@@ -191,3 +191,103 @@ def test_stray_write_into_readonly_context_is_flagged_even_with_acceptance(tmp_p
     assert res["attempts"][1]["gate"] == "PASS"
     assert res["acceptance_cases"] == {"R1#1": "passed"}
     assert not (tmp_path / "wt" / ".readonly-context-orders").exists()
+
+
+def test_long_prompts_go_to_a_readonly_file_instead_of_the_command_line(tmp_path):
+    import os
+
+    from engine.pipeline.module_builder import (
+        MAX_INLINE_PROMPT_BYTES,
+        PROMPT_FILE,
+        spill_prompt,
+    )
+
+    assert spill_prompt("short", tmp_path) == "short" and not (tmp_path / PROMPT_FILE).exists()
+    # Measured in UTF-8 bytes: 7K chars of Vietnamese (3 bytes each) is over a Linux-safe argument.
+    long_prompt = "Quy tắc nghiệp vụ " + "ệ" * (MAX_INLINE_PROMPT_BYTES // 3 + 1)
+    inline = spill_prompt(long_prompt, tmp_path)
+    assert str(tmp_path / PROMPT_FILE) in inline and len(inline.encode("utf-8")) < 1000
+    assert (tmp_path / PROMPT_FILE).read_text(encoding="utf-8") == long_prompt
+    assert not os.access(tmp_path / PROMPT_FILE, os.W_OK)  # the agent cannot rewrite its own instructions
+
+
+def test_build_module_uses_slim_brief_json_and_escalates_retry_tier(tmp_path):
+    import json
+
+    from engine.spec_generator import spec_store
+
+    primary_agent = tmp_path / "primary_agent.py"
+    primary_agent.write_text(
+        "import pathlib, sys\n"
+        "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+        "assert 'brief_orders.json' in prompt, prompt\n"
+        "pkg = pathlib.Path('orders')\n"
+        "(pkg / 'tests').mkdir(parents=True, exist_ok=True)\n"
+        "(pkg / '__init__.py').write_text('\"\"\"Orders.\"\"\"\\n\\nfrom orders.service import double\\n\\n__all__ = [\"double\"]\\n', encoding='utf-8')\n"
+        # Intentionally leave an unsolicited .md so Attempt 1 fails Gate 0 and triggers retry tier.
+        "(pkg / 'NOTES.md').write_text('# stray\\n', encoding='utf-8')\n"
+        "(pkg / 'service.py').write_text('\"\"\"Service.\"\"\"\\n\\n\\ndef double(x: int) -> int:\\n    return x * 2\\n', encoding='utf-8')\n"
+        "(pkg / 'tests' / 'test_service.py').write_text('\"\"\"Tests.\"\"\"\\n\\nfrom orders import double\\n\\n\\ndef test_ok():\\n    assert double(2) == 4\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    retry_agent = tmp_path / "retry_agent.py"
+    retry_agent.write_text(
+        "import pathlib, sys\n"
+        "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+        "assert 'unsolicited-markdown' in prompt, prompt\n"
+        "(pathlib.Path('orders') / 'NOTES.md').unlink(missing_ok=True)\n",
+        encoding="utf-8",
+    )
+
+    ctx = tmp_path / "specs"
+    ctx.mkdir()
+    spec_data = {
+        "module": "orders",
+        "facts": {
+            "files": [f"src/orders/file_{i}.py" for i in range(15)],
+            "functions": [f"helper_fn_{i}" for i in range(25)],
+            "tables": [],
+            "table_columns": {},
+            "dependencies": [],
+        },
+        "interface": [{"name": "double", "legacy": "double", "params": ["x"]}],
+        "rules": [{"id": "R1", "text": "Returns x * 2.", "source": "orders.py:1", "examples": []}],
+        "questions": [{"question": "Handle negative?", "answer": "Multiply by 2 as-is."}],
+        "plan": {"stack": "python", "persistence": "none"},
+    }
+    spec_json = ctx / "orders.spec.json"
+    spec_json.write_text(json.dumps(spec_data), encoding="utf-8")
+    spec_store.write_brief(ctx, "orders", spec_data)
+    (ctx / "slice_orders.xml").write_text("<slice/>", encoding="utf-8")
+
+    lines = []
+
+    async def sink(line: str) -> None:
+        lines.append(line)
+
+    res = asyncio.run(build_module(
+        module="orders",
+        output_repo=tmp_path / "out",
+        worktrees_root=tmp_path / "wt",
+        agents=[("primary", [sys.executable, str(primary_agent)])],
+        retry_agents=[("retry", [sys.executable, str(retry_agent)])],
+        spec_path=ctx / "spec_orders.md",
+        spec_json_path=spec_json,
+        slice_path=ctx / "slice_orders.xml",
+        stack="python",
+        stack_label="Python Clean Architecture",
+        file_layout="orders/__init__.py, orders/service.py, orders/tests/test_service.py",
+        workspace_root=WORKSPACE_ROOT,
+        on_line=sink,
+        acceptance_cases=[{"id": "R1#1", "entry": "double", "input": {"x": 5}, "expected": {"value": 10}}],
+    ))
+
+    assert res["status"] == "MERGED", res
+    assert res["attempts"][0]["model_tier"] == "primary"
+    assert res["attempts"][0]["gate"] == "FAIL"
+    assert res["attempts"][1]["model_tier"] == "retry"
+    assert res["attempts"][1]["agent"] == "retry"
+    assert res["attempts"][1]["gate"] == "PASS"
+    assert res["brief_stats"]["brief_file"] == "brief_orders.json"
+    assert res["brief_stats"]["brief_bytes"] < res["brief_stats"]["legacy_md_bytes"]
+    assert res["brief_stats"]["saved_pct"] > 0

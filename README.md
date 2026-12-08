@@ -74,6 +74,11 @@ python cli.py approve --project demo_multi --all --by engineer
 # 4. Resume Stage 4-6 (worktree build + Pre-CI Gate + Spec Acceptance + merge)
 python cli.py run --repo repos/demo_multi --project demo_multi --stack python
 
+# Large repos: plan the stages, cut dependency cycles, generate the app shell (all 0 token)
+python cli.py plan --project demo_multi --stack python
+python cli.py contract --project demo_multi --suggested --by engineer
+python cli.py shell --project demo_multi --stack typescript
+
 # Optional: run standalone Pre-CI Gate or Spec Kanban UI
 python engine/hooks/pre_ci_gate.py gates/fixtures/bad_ai_output
 python -m uvicorn web.server:app --port 8080   # open http://localhost:8080/board
@@ -130,6 +135,11 @@ python cli.py approve --project demo_multi --all --by ky_su
 
 # Build worktree + kiểm tra Gate/Acceptance + merge
 python cli.py run --repo repos/demo_multi --project demo_multi --stack python
+
+# Repo lớn: lập kế hoạch theo chặng, cắt vòng phụ thuộc, sinh app shell (đều 0 token)
+python cli.py plan --project demo_multi --stack python
+python cli.py contract --project demo_multi --suggested --by ky_su
+python cli.py shell --project demo_multi --stack typescript
 
 # Khởi động Kanban Workbench UI
 python -m uvicorn web.server:app --port 8080

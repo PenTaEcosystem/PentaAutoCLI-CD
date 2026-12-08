@@ -1,7 +1,7 @@
 # BÁO CÁO TÓM TẮT KỸ THUẬT BƯỚC 1 (PHA 1)
 ## Nền Móng `PentaAutoCLI-CD v2` & Hệ Thống Pre-CI/CD Chuẩn Production AI (Biome v2 + Polyglot Gates)
 
-**Thư mục triển khai:** `c:\Users\gooleseswsq1\Desktop\baby sight\env\lab\Ai company piline\penta-autocli-v2`  
+**Thư mục triển khai:** `penta-autocli-v2/` (thư mục gốc của repo)  
 **Trạng thái kiểm chứng:** `15/15` Unit & Integration Tests PASSED (`0` giả lập, `100%` chạy công cụ thật)
 
 ---
@@ -14,7 +14,7 @@
   - **`@biomejs/biome@2.6.8`** (Rust-based Formatter, Type-Aware Linter & GritQL Plugin Engine).
   - **`lefthook@2.2.2`** (Go-based Parallel Git Hook Orchestrator; đã cài `.git/hooks/pre-commit` và `.git/hooks/pre-push`).
 - Kết nối trực tiếp với các công cụ đã có trên máy Windows của bạn:
-  - **`ruff`** (Python linter), **`ast-grep` / `sg`** (Cross-language AST policy guard), **`cargo`** (Rust toolchain), **`go`** (Golang toolchain), **`rea` v6.9.0** (`morluto/rea`), và **`agy.EXE`** (`C:\Users\gooleseswsq1\AppData\Local\agy\bin\agy.EXE`).
+  - **`ruff`** (Python linter), **`ast-grep` / `sg`** (Cross-language AST policy guard), **`cargo`** (Rust toolchain), **`go`** (Golang toolchain), **`rea` v6.9.0** (`morluto/rea`), và **`agy.EXE`** (cài trong `%LOCALAPPDATA%gyingy.EXE`).
 
 ### 1.2. Thiết kế Luật Chặn AI (Biome v2 + GritQL + ast-grep)
 1. **`gates/biome.production.json` (Cổng Biome v2 cho mọi code Web/TS/JS/JSON/CSS/GraphQL do AI sinh ra):**

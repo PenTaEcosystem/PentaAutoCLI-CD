@@ -26,7 +26,15 @@ from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from engine.pipeline_runner import AGENT_MODEL, AsyncPipelineRunner, find_agy_cli
+from engine.evals.harness_eval import evaluate_project
+from engine.pipeline_runner import (
+    AGENT_MODEL,
+    CLAUDE_EFFORT,
+    CLAUDE_MODEL,
+    CLAUDE_RETRY_EFFORT,
+    AsyncPipelineRunner,
+    find_agy_cli,
+)
 
 STATIC_DIR = WORKSPACE_DIR / "web" / "static"
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
@@ -57,27 +65,108 @@ async def broadcast_event(channel: str, text: str, data: dict[str, Any] | None =
             event_subscribers.remove(dq)
 
 
+def _project_fingerprint(project_dir: Path) -> str:
+    """Cheap mtime+size signature so SSE pushes live board refreshes for terminal/Docker CLI runs too."""
+    parts: list[str] = []
+    for name in ("running.json", "contracts.json"):
+        p = project_dir / name
+        if p.exists():
+            st = p.stat()
+            parts.append(f"{name}:{st.st_mtime_ns}:{st.st_size}")
+    for sub in sorted(project_dir.glob("cli_sessions*")):
+        if sub.is_dir():
+            files = list(sub.glob("cli_*.json"))
+            latest = max((f.stat().st_mtime_ns for f in files), default=0)
+            parts.append(f"{sub.name}:{len(files)}:{latest}")
+    mdir = project_dir / "modules"
+    if mdir.is_dir():
+        specs = list(mdir.glob("*.spec.json"))
+        latest_s = max((f.stat().st_mtime_ns for f in specs), default=0)
+        parts.append(f"mods:{len(specs)}:{latest_s}")
+    return "|".join(parts)
+
+
 async def sse_event_stream(request):
-    """Server-Sent Events endpoint streaming live logs, stages, and CLI block updates."""
+    """Server-Sent Events endpoint streaming live logs, stages, CLI reasoning, and disk-watched updates."""
+    project = _safe_name(request.query_params.get("project"))
+    project_dir = (WORKSPACE_DIR / "specs" / project) if project else None
+    live_log_path = (project_dir / "live_log.jsonl") if project_dir else None
+
     client_queue = asyncio.Queue()
     event_subscribers.append(client_queue)
 
-    # Send initial handshake, then replay recent events so a page opened mid-run still shows the flow.
+    # Send initial handshake, replay in-memory events and recent live_log.jsonl entries (from terminal/Docker CLI runs).
     await client_queue.put({
         "channel": "system",
-        "text": "🔌 Đã kết nối SSE trực tiếp với Multi-CLI Engine!",
-        "data": {"connected": True, "replay": len(recent_events[-100:])}
+        "text": f"🔌 Đã kết nối SSE real-time ({AGENT_MODEL} → claude/{CLAUDE_MODEL})!",
+        "data": {"connected": True, "project": project, "replay": len(recent_events[-100:])}
     })
-    for past in recent_events[-100:]:
+    for past in recent_events[-80:]:
         await client_queue.put({**past, "data": {**(past.get("data") or {}), "replayed": True}})
 
+    log_offset = 0
+    if live_log_path and live_log_path.is_file():
+        try:
+            raw_bytes = live_log_path.read_bytes()
+            log_offset = len(raw_bytes)
+            for ln in raw_bytes.decode("utf-8", errors="replace").splitlines()[-40:]:
+                if not ln.strip():
+                    continue
+                try:
+                    item = json.loads(ln)
+                    await client_queue.put({
+                        "channel": item.get("channel", "system"),
+                        "text": item.get("text", ""),
+                        "data": {**(item.get("data") or {}), "replayed": True},
+                    })
+                except ValueError:
+                    pass
+        except OSError:
+            log_offset = 0
+
+    last_fp = _project_fingerprint(project_dir) if project_dir and project_dir.is_dir() else ""
+
     async def event_generator():
+        nonlocal log_offset, last_fp
         try:
             while True:
                 if await request.is_disconnected():
                     break
+                # Poll live_log.jsonl & board state so external CLI / Docker runs stream in real time.
+                if live_log_path and live_log_path.is_file():
+                    try:
+                        size = live_log_path.stat().st_size
+                        if size < log_offset:
+                            log_offset = 0
+                        if size > log_offset:
+                            with live_log_path.open("rb") as fh:
+                                fh.seek(log_offset)
+                                chunk = fh.read()
+                            log_offset += len(chunk)
+                            for ln in chunk.decode("utf-8", errors="replace").splitlines():
+                                if not ln.strip():
+                                    continue
+                                try:
+                                    item = json.loads(ln)
+                                    yield {
+                                        "event": "pipeline_event",
+                                        "data": json.dumps({
+                                            "channel": item.get("channel", "system"),
+                                            "text": item.get("text", ""),
+                                            "data": item.get("data") or {},
+                                        }, ensure_ascii=False),
+                                    }
+                                except ValueError:
+                                    pass
+                    except OSError:
+                        pass
+                if project_dir and project_dir.is_dir():
+                    fp = _project_fingerprint(project_dir)
+                    if fp != last_fp:
+                        last_fp = fp
+                        yield {"event": "board_update", "data": json.dumps({"project": project})}
                 try:
-                    event_data = await asyncio.wait_for(client_queue.get(), timeout=1.0)
+                    event_data = await asyncio.wait_for(client_queue.get(), timeout=0.8)
                     yield {
                         "event": "pipeline_event",
                         "data": json.dumps(event_data, ensure_ascii=False)
@@ -112,8 +201,8 @@ async def api_start_pipeline(request):
     if target_module:
         target_module = str(target_module).strip().lower()
     custom_instructions = body.get("custom_instructions", "").strip()
-    # Default force_live=True: Always execute real AI CLI (Google Pro agy) without mock/simulation
-    force_live = bool(body.get("force_live_cli", True))
+    # Default force_live=False: reuse already-MERGED modules whose spec hash & contracts have not changed.
+    force_live = bool(body.get("force_live_cli", False))
     try:
         max_modules = int(body.get("max_modules", 15))
     except (TypeError, ValueError):
@@ -367,7 +456,7 @@ async def api_get_repos(request):
                 elif (p / "src" / "app" / "Modules").exists() and (p / "src" / "app" / "Modules").is_dir():
                     addons_list = sorted([d.name.lower() for d in (p / "src" / "app" / "Modules").iterdir() if d.is_dir() and not d.name.startswith(".")])
                 elif (p / "specs").exists() and (p / "specs").is_dir():
-                    # Spec-Driven modules (e.g. salto-ai-api-develop)
+                    # Spec-Driven modules (specs/<timestamp>-<name>/...)
                     addons_list = sorted({
                         re.sub(r"^[0-9]+-[0-9]+-", "", d.name).replace("-", "_").lower()
                         for d in (p / "specs").iterdir() if d.is_dir() and not d.name.startswith(".")
@@ -915,8 +1004,53 @@ async def api_board(request):
     if not project or not (project_dir / "modules").is_dir():
         return JSONResponse({"error": f"Unknown project '{project}'"}, status_code=404)
     board = build_board(project_dir)
-    board["pipeline_running"] = pipeline_running
+    board["pipeline_running"] = pipeline_running or bool(board.get("running"))
     return JSONResponse(board)
+
+
+def _detect_project_stack(project_dir: Path) -> str:
+    for folder, stack in (
+        ("cli_sessions_ts", "typescript"),
+        ("cli_sessions_rust", "rust"),
+        ("cli_sessions_laravel", "laravel"),
+        ("cli_sessions_go", "golang"),
+        ("cli_sessions_fastapi", "fastapi"),
+        ("cli_sessions_refactor", "refactor"),
+        ("cli_sessions", "python"),
+    ):
+        if (project_dir / folder).is_dir() and any((project_dir / folder).glob("cli_*.json")):
+            return stack
+    return "typescript"
+
+
+async def api_eval(request):
+    """Live Harness Eval metrics (Attempt-1 rate, model comparison, gate blocks, brief compression, running module)."""
+    from datetime import UTC, datetime
+
+    project = _safe_name(request.query_params.get("project"))
+    project_dir = WORKSPACE_DIR / "specs" / project
+    if not project or not project_dir.is_dir():
+        return JSONResponse({"error": f"Unknown project '{project}'"}, status_code=404)
+    stack = (request.query_params.get("stack") or "").strip().lower() or _detect_project_stack(project_dir)
+    report = evaluate_project(project_dir, stack=stack)
+    running_file = project_dir / "running.json"
+    running_info = None
+    if running_file.is_file():
+        try:
+            running_info = json.loads(running_file.read_text(encoding="utf-8"))
+            started = running_info.get("started_at")
+            if started:
+                dt = datetime.fromisoformat(started)
+                running_info["elapsed_s"] = max(0, int((datetime.now(UTC) - dt).total_seconds()))
+        except (OSError, ValueError):
+            running_info = None
+    report["running"] = running_info
+    report["pipeline_running"] = pipeline_running or bool(running_info)
+    report["defaults"] = {
+        "primary": f"agy ({AGENT_MODEL})",
+        "fallback": f"claude ({CLAUDE_MODEL}, {CLAUDE_EFFORT} → retry {CLAUDE_RETRY_EFFORT})",
+    }
+    return JSONResponse(report)
 
 
 async def api_spec_json(request):
@@ -1021,6 +1155,7 @@ routes = [
     Route("/board", serve_board),
     Route("/api/split", api_split_preview),
     Route("/api/board", api_board),
+    Route("/api/eval", api_eval),
     Route("/api/board/projects", api_board_projects),
     Route("/api/modules/revert", api_module_revert, methods=["POST"]),
     Route("/api/projects/delete", api_project_delete, methods=["POST"]),

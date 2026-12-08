@@ -10,6 +10,23 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.8",
-    "lefthook": "2.2.2"
+    "@types/markdown-it": "^14.2.0",
+    "@types/markdown-it-link-attributes": "^3.0.5",
+    "@types/node": "^22.20.5",
+    "color2k": "^2.2.0",
+    "lefthook": "2.2.2",
+    "markdown-it": "^14.3.3",
+    "markdown-it-link-attributes": "^4.0.1",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@chatwoot/utils": "^0.0.58",
+    "@radix-ui/colors": "^3.0.0",
+    "@types/js-cookie": "^3.0.6",
+    "axios": "^1.21.1",
+    "countries-and-timezones": "^3.11.0",
+    "date-fns": "^4.4.0",
+    "js-cookie": "^3.0.8",
+    "timezone-phone-codes": "^0.0.2"
   }
 }

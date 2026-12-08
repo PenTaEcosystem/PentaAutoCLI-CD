@@ -206,3 +206,13 @@ def test_board_flags_circular_dependencies_and_blocks_them(tmp_path):
     assert cards["alpha"]["dag_clean"] is False and cards["alpha"]["cycle_peers"] == ["beta"]
     assert cards["beta"]["dag_clean"] is False and cards["beta"]["cycle_peers"] == ["alpha"]
     assert cards["alpha"]["column"] == "blocked" and cards["beta"]["column"] == "blocked"
+
+    # Once an engineer approves a contract cutting alpha -> beta, the board reflects the unblocked DAG.
+    from engine.spec_generator.spec_store import add_contracts
+
+    add_contracts(root, [("alpha", "beta")], "engineer")
+    board_after = build_board(root)
+    assert board_after["dag_clean"] is True
+    cards_after = {c["module"]: c for c in board_after["modules"]}
+    assert cards_after["alpha"]["column"] == "approved"
+    assert cards_after["beta"]["column"] == "blocked"  # waiting for alpha to merge first

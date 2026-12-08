@@ -30,7 +30,7 @@ EXE = ".exe" if os.name == "nt" else ""
 ENTRY_PATHS = {
     "rust": "{m}/Cargo.toml with a binary target named `acceptance` (src/bin/acceptance.rs)",
     "golang": "{m}/cmd/acceptance/main.go (package main, inside the {m} Go module)",
-    "typescript": "{m}/acceptance.ts (run with `node --experimental-strip-types`: plain TS, no enums/namespaces, Node built-ins only)",
+    "typescript": "{m}/acceptance.ts (run with `node --experimental-strip-types`: plain TS, no enums/namespaces, write output via process.stdout.write, NOT console.log; use Node built-ins and only packages already installed in the workbench)",
     "laravel": "acceptance/{m}.php (requires vendor/autoload.php, run with `php`)",
 }
 

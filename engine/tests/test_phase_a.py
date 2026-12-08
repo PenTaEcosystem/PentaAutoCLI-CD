@@ -37,7 +37,7 @@ def test_maven_tree_is_split_by_package_then_by_references(tmp_path, monkeypatch
     uriage = sorted(sorted(v) for k, v in mods.items() if k.startswith("uriage_"))
     assert uriage == [["Alpha0", "Alpha1", "Alpha2"], ["Bravo0", "Bravo1", "Bravo2"]]  # Louvain kept groups whole
     assert all(len(v) <= 4 for v in mods.values()) and len(assignment) == len(files)  # every file, none too big
-    assert deps["juchu"] == {"zaiko"}
+    assert deps["juchu"] == {"zaiko": 1}  # module -> {dependency: file references behind it}
 
 
 def test_graph_keeps_every_module(tmp_path):
@@ -271,3 +271,219 @@ def test_bounded_context_gate_blocks_circular_dependency_before_stage4(tmp_path)
         for d in (root / "specs" / project, root / "repos" / project):
             if d.exists():
                 shutil.rmtree(d, onerror=lambda fn, p, _: (os.chmod(p, stat.S_IWRITE), fn(p)))
+
+
+def test_false_cycles_are_cut_by_manifest_and_inherit_proof_and_merged_back(tmp_path):
+    from engine.core.module_splitter import (
+        find_packages,
+        known_unit_deps,
+        resolve_false_cycles,
+    )
+
+    def addon(name: str, depends: list[str], body: str) -> None:
+        d = tmp_path / "addons" / name
+        d.mkdir(parents=True)
+        (d / "__manifest__.py").write_text(f"{{'name': '{name}', 'depends': {depends!r}}}", encoding="utf-8")
+        (d / "models.py").write_text(body, encoding="utf-8")
+
+    addon("acct", [], "class Move:\n    _name = 'acct.move'\n")
+    # 'shop' declares a dependency on an addon that is not in the repo; only _inherit proves shop -> acct.
+    addon("shop", ["missing_payment"], "class Move:\n    _inherit = 'acct.move'\n")
+    addon("misc", [], "class Thing:\n    _name = 'misc.thing'\n")
+    files_by_unit = {u: [f"addons/{u}/models.py"] for u in ("acct", "shop", "misc")}
+    known = known_unit_deps(tmp_path, files_by_unit, find_packages(tmp_path))
+    assert known["shop"] == {"missing_payment", "acct"}
+
+    unit_of = {"acct_1": "acct", "acct_2": "acct", "shop": "shop", "misc": "misc", "pkg_a": "src", "pkg_b": "src"}
+    deps = {
+        "acct_1": {"acct_2", "shop"},  # acct -> shop is a name guess against the proven shop -> acct
+        "acct_2": {"acct_1", "misc"},  # cycle inside one addon (our size split) + an unproven cross-addon guess
+        "shop": {"acct_1"},
+        "misc": set(),
+        "pkg_a": {"pkg_b"},  # a real cycle between packages under a generic root: left for the engineer
+        "pkg_b": {"pkg_a"},
+    }
+    sizes = dict.fromkeys(deps, 1)
+    merged, dropped = resolve_false_cycles({m: set(d) for m, d in deps.items()}, unit_of, known, sizes)
+    assert {(d["from"], d["to"]) for d in dropped} == {("acct_1", "shop"), ("acct_2", "misc")}
+    assert "would close a cycle" in next(d["reason"] for d in dropped if d["to"] == "shop")
+    assert merged == {"acct_1": "acct", "acct_2": "acct"}
+    # Too big to merge (a Rails app/ whose layers all use each other): stays a blocked cycle for the engineer.
+    merged, _ = resolve_false_cycles({m: set(d) for m, d in deps.items()}, unit_of, known, {**sizes, "acct_1": 500})
+    assert merged == {}
+
+
+def test_packages_and_declared_deps_are_read_from_every_ecosystem(tmp_path):
+    from engine.core.graph_builder import GraphBuilder
+    from engine.core.module_splitter import find_packages
+
+    def put(rel: str, text: str) -> None:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+
+    put("pom.xml", "<project><artifactId>root</artifactId></project>")  # repo root: never a unit
+    put("billing/pom.xml", "<project><parent><artifactId>root</artifactId></parent><artifactId>billing</artifactId>"
+        "<dependencies><dependency><groupId>x</groupId><artifactId>core-lib</artifactId></dependency></dependencies></project>")
+    put("core/build.gradle.kts", 'dependencies { implementation(project(":shared")) }')
+    put("crates/pay/Cargo.toml", '[package]\nname = "pay"\n[dependencies]\nledger = { path = "../ledger" }\n')
+    put("svc/go.mod", "module example.com/svc\n\nrequire (\n\texample.com/auth v1.2.0\n)\n")
+    put("web/Web.csproj", '<Project><ItemGroup><ProjectReference Include="..\\Domain\\Domain.csproj" /></ItemGroup></Project>')
+    put("packages/ui/package.json", '{"name": "@acme/ui", "dependencies": {"@acme/core": "workspace:*"}}')
+    put("engines/chat/chat.gemspec", 'Gem::Specification.new do |s|\n  s.name = "chat"\n  s.add_dependency "users"\nend\n')
+    put("packages/ui/node_modules/x/package.json", '{"name": "x"}')  # dependencies of the repo are not units
+    pk = find_packages(tmp_path, {"node_modules"})
+    assert pk == {
+        "billing": ("billing", ["core-lib"]), "core": ("core", ["shared"]), "crates/pay": ("pay", ["ledger"]),
+        "svc": ("example.com/svc", ["example.com/auth"]), "web": ("Web", ["Domain"]),
+        "packages/ui": ("@acme/ui", ["@acme/core"]), "engines/chat": ("chat", ["users"]),
+    }
+    gb = GraphBuilder(tmp_path)
+    gb.packages = pk
+    assert gb._determine_module_name(Path("packages/ui/src/Button.tsx")) == "acme_ui"
+    assert gb._determine_module_name(Path("crates/pay/src/lib.rs")) == "pay"
+
+
+def test_ruby_vue_go_rust_kotlin_are_scanned(tmp_path):
+    from engine.core.tree_sitter_scanner import TreeSitterScanner
+    sources = {
+        "a.rb": "class Conversation < ApplicationRecord\n  def self.open?\n  end\n  def assign!(agent)\n  end\nend\n",
+        "b.vue": "<script>\nexport default {\n  name: 'ChatList',\n  methods: {\n    fetchChats(page) {\n"
+                 "      if (page) {\n      }\n    },\n  },\n};\nconst load = async (id) => {\n};\n</script>\n",
+        "c.go": "type Order struct{}\nfunc (o *Order) Total() int {\n}\nfunc main() {}\n",
+        "d.rs": "pub struct Ledger;\npub async fn post_entry() {}\n",
+        "e.kt": "class Invoice {\n    suspend fun issue() {}\n}\n",
+    }
+    names = {}
+    for name, text in sources.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+        res = TreeSitterScanner().scan_file(tmp_path / name)
+        names[name] = ([f["name"] for f in res["functions"]], res["classes"])
+    assert names == {
+        "a.rb": (["open?", "assign!"], ["Conversation"]), "b.vue": (["fetchChats", "load"], ["ChatList"]),
+        "c.go": (["Total", "main"], ["Order"]), "d.rs": (["post_entry"], ["Ledger"]), "e.kt": (["issue"], ["Invoice"]),
+    }
+
+
+def test_layered_app_is_cut_by_business_domain_not_by_layer(tmp_path, monkeypatch):
+    from engine.core.module_splitter import domain_of
+
+    assert domain_of(("api", "v1", "accounts", "conversations", "messages_controller.rb")) == "conversation"
+    assert domain_of(("modules", "inboxes", "index.js")) == "inbox"
+    assert domain_of(("ContactImportJob.rb",)) == "contact"
+
+    monkeypatch.setattr(splitter, "MAX_MODULE_FILES", 3)
+    sources = {
+        "app/models/conversation.rb": "class Conversation\nend\n",
+        "app/controllers/api/v1/accounts/conversations_controller.rb": "Conversation.find(1)\n",
+        "app/services/conversations/assign_service.rb": "Conversation.first\n",
+        "app/models/contact.rb": "class Contact\nend\n",
+        "app/controllers/api/v1/accounts/contacts_controller.rb": "Contact.find(1)\n",
+        "app/jobs/contact_import_job.rb": "Contact.create\n",
+    }
+    for rel, text in sources.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    assignment, _ = split_modules(tmp_path, list(sources), GraphBuilder(tmp_path)._determine_module_name)
+    mods: dict[str, set[str]] = {}
+    for f, m in assignment.items():
+        mods.setdefault(m, set()).add(Path(f).parts[1])  # the layer each file comes from
+    assert mods == {"app_conversation": {"models", "controllers", "services"},
+                    "app_contact": {"models", "controllers", "jobs"}}
+
+
+def test_cut_suggestions_break_each_cycle_at_its_lightest_dependency():
+    from engine.core.module_splitter import dependency_cycles, suggest_cuts
+
+    deps = {"a": {"b"}, "b": {"c"}, "c": {"a"}, "d": {"a"}}
+    refs = {("a", "b"): 10, ("b", "c"): 8, ("c", "a"): 1, ("d", "a"): 3}
+    cuts = suggest_cuts(deps, refs)
+    assert [(c["from"], c["to"], c["refs"]) for c in cuts] == [("c", "a", 1)]
+    left = {m: ds - {c["to"] for c in cuts if c["from"] == m} for m, ds in deps.items()}
+    assert dependency_cycles(sorted(left), left) == []
+
+
+def test_cycle_cut_by_contract_builds_both_and_rewires_the_consumer(tmp_path):
+    import os
+    import shutil
+    import stat
+    import uuid
+
+    from engine.pipeline_runner import latest_session
+    from engine.spec_generator.spec_store import add_contracts, approve
+
+    project = f"zz_ctr_{uuid.uuid4().hex[:6]}"
+    root = Path(__file__).resolve().parents[2]
+    base = tmp_path / "legacy" / "src/main/java/jp/co/acme"
+    _java(base / "alpha/AlphaSvc.java", "AlphaSvc", "new BetaSvc();")
+    _java(base / "beta/BetaSvc.java", "BetaSvc", "new AlphaSvc();")
+    (tmp_path / "ex.py").write_text(DEP_EXTRACTOR, encoding="utf-8")
+    coder_log = tmp_path / "coder_calls.log"
+    (tmp_path / "coder.py").write_text(
+        "import pathlib, sys\n"
+        "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+        "log = pathlib.Path(sys.argv[1])\n"
+        "for name in ('alpha', 'beta'):\n"
+        "    if f\"module '{name}'\" in prompt:\n"
+        "        tag = 'contract' if 'Contract of `beta`' in prompt else 'real'\n"
+        "        log.write_text((log.read_text() if log.exists() else '') + f'{name}:{tag}\\n')\n"
+        "        d = pathlib.Path(name); (d / 'tests').mkdir(parents=True, exist_ok=True)\n"
+        "        (d / 'service.py').write_text(f'def ok():\\n    return \"{tag}\"\\n', encoding='utf-8')\n"
+        "        (d / 'tests' / f'test_{name}.py').write_text('from ' + name + '.service import ok\\n\\ndef test_o():\\n    assert ok()\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    runner = AsyncPipelineRunner(root)
+    runner.rule_extractors = [("fake", [sys.executable, str(tmp_path / "ex.py")], True)]
+    runner.agents = [("fake", [sys.executable, str(tmp_path / "coder.py"), str(coder_log)])]
+    spec_root = root / "specs" / project
+    try:
+        asyncio.run(runner.run(repo_source=str(tmp_path / "legacy"), project_name=project, target_stack="python"))
+        for m in ("alpha", "beta"):
+            approve(spec_root / "modules", m, "tester")
+        assert add_contracts(spec_root, [("alpha", "beta")], "tester") == 1
+        asyncio.run(runner.run(repo_source=str(tmp_path / "legacy"), project_name=project, target_stack="python"))
+        # alpha first against beta's contract, then beta (alpha is merged), then alpha again wired to the real beta.
+        assert coder_log.read_text(encoding="utf-8").split() == ["alpha:contract", "beta:real", "alpha:real"]
+        for m in ("alpha", "beta"):
+            s = latest_session(spec_root, m)
+            assert s["status"] == "MERGED" and not s.get("contracts"), m
+    finally:
+        for d in (spec_root, root / "repos" / project):
+            if d.exists():
+                shutil.rmtree(d, onerror=lambda fn, p, _: (os.chmod(p, stat.S_IWRITE), fn(p)))
+
+
+def test_polyglot_reference_edges_do_not_cross_languages_and_parse_rails_schema(tmp_path):
+    sources = {
+        "db/schema.rb": (
+            'ActiveRecord::Schema[7.1].define(version: 1) do\n'
+            '  create_table "conversations" do |t|\n'
+            '    t.bigint "account_id"\n'
+            '    t.integer "status"\n'
+            '  end\n'
+            '  create_table "accounts" do |t|\n'
+            '    t.string "name"\n'
+            '  end\n'
+            '  add_foreign_key "conversations", "accounts"\n'
+            'end\n'
+        ),
+        "app/models/conversation.rb": "class Conversation < ApplicationRecord\n  # mentions MessageBanner\nend\n",
+        "app/javascript/shared/MessageBanner.vue": "<template><div>Conversation</div></template><script>export default { name: 'MessageBanner' }</script>\n",
+        "app/javascript/shared/specs/bannerFixtures.js": "export const fixture = {};\n",
+        "app/javascript/shared/MessageBanner.story.vue": "<template><div/></template>\n",
+    }
+    for rel, text in sources.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+
+    graph = GraphBuilder(tmp_path).build()
+    assert set(graph["database"]["tables"]) == {"conversations", "accounts"}
+    assert graph["database"]["relationships"] == [{"from_table": "conversations", "from_col": "account_id", "to_table": "accounts"}]
+    assert graph["skipped_sources"].get("tests", 0) >= 1
+    assert graph["skipped_sources"].get("stories/docs", 0) >= 1
+    # Ruby files must NEVER gain a false dependency on Vue/JS modules by name matching.
+    for mod, info in graph["modules"].items():
+        if any(f.endswith(".rb") for f in info["files"]):
+            for dep in info["dependencies"]:
+                assert not all(f.endswith((".vue", ".js", ".ts")) for f in graph["modules"][dep]["files"]), f"{mod} -> {dep}"
+    conv_mod = next(m for m, info in graph["modules"].items() if any("conversation.rb" in f for f in info["files"]))
+    assert "conversations" in graph["modules"][conv_mod]["tables_accessed"]

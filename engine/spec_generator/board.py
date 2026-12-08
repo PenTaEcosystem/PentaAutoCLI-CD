@@ -23,6 +23,7 @@ from .spec_store import (
     CHANGED_AFTER_APPROVAL,
     acceptance_cases,
     brief_sha256,
+    load_contracts,
     load_spec,
     normalize,
     review_state,
@@ -47,7 +48,14 @@ def running_path(project_dir: Path) -> Path:
 
 def latest_session(project_dir: Path, module: str) -> dict[str, Any] | None:
     sessions = sorted(project_dir.glob(f"cli_sessions*/cli_{module}.json"), key=lambda p: p.stat().st_mtime)
-    return json.loads(sessions[-1].read_text(encoding="utf-8")) if sessions else None
+    for path in reversed(sessions):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            continue
+    return None
 
 
 def _status(results: list[str]) -> str:
@@ -80,14 +88,21 @@ def derive_tasks(spec: dict[str, Any], case_results: dict[str, str], dep_columns
 def build_board(project_dir: Path) -> dict[str, Any]:
     modules_dir = project_dir / "modules"
     graph_file = project_dir / "graph.json"
-    graph = json.loads(graph_file.read_text(encoding="utf-8")) if graph_file.exists() else {"modules": {}}
+    try:
+        graph = json.loads(graph_file.read_text(encoding="utf-8")) if graph_file.exists() else {"modules": {}}
+    except (OSError, ValueError):
+        graph = {"modules": {}}
     names = sorted(set(graph.get("modules", {})) | {p.name[: -len(".spec.json")] for p in modules_dir.glob("*.spec.json")})
     deps = {m: set(graph.get("modules", {}).get(m, {}).get("dependencies", [])) & set(names) for m in names}
+    contracts = load_contracts(project_dir)
     running = {}
     if running_path(project_dir).exists():
-        running = json.loads(running_path(project_dir).read_text(encoding="utf-8"))
+        try:
+            running = json.loads(running_path(project_dir).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            running = {}
 
-    bc = bounded_context_summary(names, deps)
+    bc = bounded_context_summary(names, {m: ds - contracts.get(m, set()) for m, ds in deps.items()})
     columns: dict[str, str] = {}
     cards = []
     for mod in build_order(names, deps):  # dependencies first: their column decides "blocked"
@@ -97,7 +112,8 @@ def build_board(project_dir: Path) -> dict[str, Any]:
         current = brief_sha256(modules_dir, mod)
         fresh = bool(session and current and session.get("spec_sha256") == current)  # built from this approved spec
         cycle_peers = bc["cycle_peers"].get(mod, [])
-        blocked_by = sorted(d for d in deps[mod] if columns.get(d) != "done")
+        under_contract = {d for d in contracts.get(mod, set()) if review_state(modules_dir, d) == APPROVED}
+        blocked_by = sorted(d for d in deps[mod] if d not in under_contract and columns.get(d) != "done")
         if running.get("module") == mod:
             column = "running"
         elif spec is None:

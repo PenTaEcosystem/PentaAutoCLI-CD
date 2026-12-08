@@ -166,10 +166,20 @@ def test_verify_source_formats(tmp_path):
     files = [r"juchu\A.java"]  # Windows-style path as stored by the scanner
     assert verify_source("juchu/A.java:8,23", tmp_path, files)
     assert verify_source("juchu/A.java:12-14", tmp_path, files)
+    assert verify_source("juchu/A.java:1-2; juchu/A.java:10-12", tmp_path, files)
     assert verify_source("A.java:30", tmp_path, files)
     assert not verify_source("juchu/A.java:8,31", tmp_path, files)  # one spot past EOF
     assert not verify_source("juchu/B.java:1", tmp_path, files)  # not a module file
     assert not verify_source("somewhere in the code", tmp_path, files)
+
+
+def test_corrupt_null_spec_is_quarantined_without_crashing(tmp_path):
+    from engine.spec_generator.spec_store import load_spec
+
+    bad = spec_json_path(tmp_path, "broken")
+    bad.write_bytes(b"\x00" * 512)
+    assert load_spec(bad) is None
+    assert not bad.exists() and bad.with_name("broken.spec.json.corrupt").exists()
 
 
 def test_rule_extractor_spills_oversized_non_stdin_prompt_and_resumes_checkpoints(tmp_path, monkeypatch):
@@ -222,3 +232,41 @@ def test_rule_extractor_spills_oversized_non_stdin_prompt_and_resumes_checkpoint
     assert second["rules"] and len(second["rules"]) == 2
     assert not ckpt.exists()
     assert state_file.read_text(encoding="utf-8").splitlines() == ["m/A.java", "m/B.java", "m/B.java"]
+
+
+def test_find_legacy_test_files_and_uncovered_interfaces(tmp_path):
+    from engine.spec_generator.rule_extractor import find_legacy_test_files
+    from engine.spec_generator.spec_store import uncovered_interfaces
+
+    repo = tmp_path / "repo"
+    (repo / "app" / "javascript" / "shared" / "helpers" / "specs").mkdir(parents=True)
+    (repo / "app" / "javascript" / "shared" / "helpers" / "colorHelper.js").write_text("export const x = 1;\n", encoding="utf-8")
+    (repo / "app" / "javascript" / "shared" / "helpers" / "specs" / "colorHelper.spec.js").write_text("it('ok', () => {});\n", encoding="utf-8")
+    (repo / "app" / "models").mkdir(parents=True)
+    (repo / "spec" / "models").mkdir(parents=True)
+    (repo / "app" / "models" / "account.rb").write_text("class Account; end\n", encoding="utf-8")
+    (repo / "spec" / "models" / "account_spec.rb").write_text("RSpec.describe Account do end\n", encoding="utf-8")
+
+    found = find_legacy_test_files(
+        repo,
+        [r"app\javascript\shared\helpers\colorHelper.js", "app/models/account.rb"],
+    )
+    assert found == [
+        "app/javascript/shared/helpers/specs/colorHelper.spec.js",
+        "spec/models/account_spec.rb",
+    ]
+
+    spec = {
+        "interface": [
+            {"name": "covered_fn", "params": ["x"]},
+            {"name": "stub_risk_fn", "params": ["y"]},
+        ],
+        "rules": [
+            {
+                "id": "R1",
+                "text": "rule",
+                "examples": [{"entry": "covered_fn", "input": {"x": 1}, "expected": {"value": 2}}],
+            }
+        ],
+    }
+    assert uncovered_interfaces(spec) == ["stub_risk_fn"]

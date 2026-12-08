@@ -7,32 +7,32 @@ dependencies compare with the ones a manifest declares (Odoo __manifest__.py), a
 extraction will need per module.
 """
 
-import ast
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
 try:
     from engine.core.graph_builder import GraphBuilder
-    from engine.core.module_splitter import MAX_MODULE_FILES, bounded_context_summary
+    from engine.core.module_splitter import (
+        MAX_MODULE_FILES,
+        bounded_context_summary,
+        ident,
+    )
     from engine.core.tree_sitter_scanner import IGNORED_DIR_NAMES, SCANNED_SUFFIXES
     from engine.spec_generator.rule_extractor import numbered_chunks
 except ImportError:
     from core.graph_builder import GraphBuilder
-    from core.module_splitter import MAX_MODULE_FILES, bounded_context_summary
+    from core.module_splitter import (
+        MAX_MODULE_FILES,
+        bounded_context_summary,
+        ident,
+    )
     from core.tree_sitter_scanner import IGNORED_DIR_NAMES, SCANNED_SUFFIXES
     from spec_generator.rule_extractor import numbered_chunks
 
 TINY_MODULE_FILES = 2
 # Non-code assets that never carry business rules: not worth flagging as "unscanned".
 ASSET_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".eot", ".map", ".po", ".pot", ".mo"}
-
-
-def _manifest_depends(path: Path) -> list[str]:
-    try:
-        return list(ast.literal_eval(path.read_text(encoding="utf-8")).get("depends", []))
-    except (ValueError, SyntaxError, OSError, AttributeError):
-        return []
 
 
 def split_report(repo_dir: Path) -> dict[str, Any]:
@@ -76,11 +76,11 @@ def split_report(repo_dir: Path) -> dict[str, Any]:
 
     # Found dependencies at unit level vs the ones declared in manifests (only units present in this repo count).
     dep_check = []
+    declared_by_unit = {ident(name): {ident(d) for d in deps} for name, deps in builder.packages.values()}
     for unit, mods in sorted(units.items()):
-        manifest = next((p for p in (repo_dir / "addons" / unit / "__manifest__.py", repo_dir / unit / "__manifest__.py") if p.exists()), None)
-        if manifest is None:
+        if unit not in declared_by_unit:
             continue
-        declared = {d for d in _manifest_depends(manifest) if d in units}
+        declared = declared_by_unit[unit] & units.keys()
         found: set[str] = {unit_of(f) for m in mods for d in modules[m]["dependencies"] for f in modules[d]["files"]} - {unit}
         dep_check.append({"unit": unit, "declared": sorted(declared), "found_not_declared": sorted(found - declared),
                           "declared_not_found": sorted(declared - found)})
@@ -101,6 +101,9 @@ def split_report(repo_dir: Path) -> dict[str, Any]:
         "cyclic_modules": bc["cyclic_modules"],
         "dag_clean_modules": bc["dag_clean_modules"],
         "dependency_check": dep_check,
+        "merged_cycles": graph.get("merged_cycles", {}),
+        "dropped_dependencies": graph.get("dropped_dependencies", []),
+        "cut_suggestions": graph.get("cut_suggestions", []),
         "extraction_calls_total": sum(r["extraction_calls"] for r in rows),
         "max_module_files": MAX_MODULE_FILES,
     }

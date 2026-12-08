@@ -3,14 +3,19 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: penta-autocli-workbench:linux
-    container_name: penta-autocli-workbench
+    image: penta-autocli-v2:linux
+    container_name: penta-autocli-v2-linux
     ports:
       - "8080:8080"
     environment:
-      - PENTA_AGY_MODEL=${PENTA_AGY_MODEL:-gemini-4-hydrogen-high}
-      - PENTA_CLAUDE_MODEL=${PENTA_CLAUDE_MODEL:-haiku}
+      PENTA_AGY_MODEL: ${PENTA_AGY_MODEL:-gemini-4-hydrogen-xhigh}
+      PENTA_CLAUDE_MODEL: ${PENTA_CLAUDE_MODEL:-opus}
+      PENTA_CLAUDE_EFFORT: ${PENTA_CLAUDE_EFFORT:-high}
+      PENTA_CLAUDE_RETRY_EFFORT: ${PENTA_CLAUDE_RETRY_EFFORT:-xhigh}
     volumes:
-      - ./repos:/app/repos
       - ./specs:/app/specs
+      - ./repos:/app/repos
+      - ./engine:/app/engine
+      - ./web:/app/web
+      - ./gates:/app/gates
     restart: unless-stopped

@@ -75,6 +75,22 @@
   .stacks { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:8px; }
   .stats { display:flex; flex-wrap:wrap; gap:14px; margin:8px 0; }
   .stats div b { display:block; font-size:18px; }
+  /* real-time telemetry HUD + filter bar */
+  #hud { display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:10px; padding:10px 16px; background:#121318; border-bottom:1px solid var(--line); }
+  .kpi { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:8px 12px; display:flex; flex-direction:column; gap:2px; }
+  .kpi .lbl { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  .kpi .val { font-size:18px; font-weight:700; display:flex; align-items:baseline; gap:6px; }
+  .kpi .sub { font-size:11px; color:var(--muted); }
+  .kpi.live { border-color:var(--run); background:linear-gradient(135deg,#1c1d23,#201b2e); }
+  #hudModels { display:flex; flex-wrap:wrap; gap:6px; align-items:center; padding:6px 16px; background:#101116; border-bottom:1px solid var(--line); font-size:12px; }
+  .pill { display:inline-flex; align-items:center; gap:6px; padding:2px 9px; border-radius:999px; background:var(--card); border:1px solid var(--line); font-size:11px; color:var(--text); }
+  .pill.ok { border-color:rgba(63,178,127,.5); color:#8be0b8; }
+  .pill.run { border-color:rgba(167,139,250,.6); color:#d3c3ff; }
+  .pill.warn { border-color:rgba(224,164,58,.5); color:#f2c97d; }
+  #filterBar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px 16px; border-bottom:1px solid var(--line); background:var(--bg); }
+  #filterBar input { min-width:220px; padding:5px 10px; }
+  .ftab { padding:4px 10px; font-size:12px; border-radius:999px; background:var(--panel); border:1px solid var(--line); color:var(--muted); }
+  .ftab.active { background:var(--accent); border-color:var(--accent); color:#fff; }
   @media (max-width:900px) { .board { grid-template-columns:1fr; } #activity { height:160px; } }
 </style>
 </head>
@@ -84,17 +100,27 @@
   <button id="newProject">＋ Dự án mới</button>
   <button id="deleteProject" title="Xóa spec, phiên CLI và code đã sinh (mọi ngôn ngữ) của dự án này">🗑 Xóa dự án</button>
   <label class="muted">Agent <select id="agents" aria-label="Agent viết code">
-    <option value="claude,agy">Claude → agy dự phòng</option>
-    <option value="agy,claude">agy → Claude dự phòng</option>
-    <option value="agy">Chỉ agy</option>
-    <option value="claude">Chỉ Claude</option>
+    <option value="agy,claude">agy (Hydrogen XHigh) → Claude (Opus) dự phòng</option>
+    <option value="claude,agy">Claude (Opus) → agy (Hydrogen XHigh) dự phòng</option>
+    <option value="agy">Chỉ agy (Hydrogen XHigh)</option>
+    <option value="claude">Chỉ Claude (Opus)</option>
   </select></label>
   <button id="runAll" class="primary" title="Chỉ build các module đã duyệt & sạch vòng DAG; module đã xong được giữ nguyên">▶ Build đã duyệt</button>
   <span class="grow"></span>
+  <span class="pill" id="sseBadge"><span class="live-dot" id="hdrDot" aria-hidden="true"></span><span id="sseLabel">Đang kết nối SSE…</span></span>
   <span class="muted" id="status" aria-live="polite"></span>
 </header>
-<div class="muted" style="padding:6px 16px;background:#121318;border-bottom:1px solid var(--line);font-size:12px">
-  Luồng vận hành: <b>1.</b> Tách Bounded Context (0 token, lọc vòng DAG) → <b>2.</b> Kỹ sư duyệt Spec + Ca test → <b>3.</b> AI viết code trong Git Worktree → <b>4.</b> Pre-CI Gate + Acceptance mới Merge
+<section id="hud" aria-label="Chỉ số tiến trình Real-Time"></section>
+<div id="hudModels" aria-label="So sánh Model & Harness Eval"></div>
+<div id="filterBar" aria-label="Lọc module">
+  <input id="searchMod" placeholder="🔍 Tìm tên module (vd: inbox, keyboard, markdown…)" aria-label="Tìm module">
+  <button class="ftab active" data-filter="active">Đang làm / Đã duyệt / Xong</button>
+  <button class="ftab" data-filter="all">Tất cả module</button>
+  <button class="ftab" data-filter="dag_clean">Sạch DAG</button>
+  <button class="ftab" data-filter="cyclic">Dính vòng SCC</button>
+  <button class="ftab" data-filter="open_q">Còn câu hỏi mở</button>
+  <span class="grow"></span>
+  <span class="muted" id="filterCount"></span>
 </div>
 <div id="progress" aria-hidden="true"><i></i></div>
 <main><div class="board" id="board" aria-label="Bảng Kanban"></div></main>
@@ -141,7 +167,9 @@ const STACKS = [
   ["golang", "Go (Gin)", "Test chấp nhận qua cổng JSON"],
   ["laravel", "Laravel / PHP", "Cần cài php trên máy"],
 ];
-let board = null, selected = null, busy = false, editing = null, lastMsg = null;
+let board = null, evalData = null, selected = null, busy = false, editing = null, lastMsg = null;
+let modFilter = storage("board.filter") || "active", searchTerm = "";
+let sseSource = null, sseProject = null, runningStartedMs = null;
 const liveByModule = {};  // module -> latest agent/gate line (SSE)
 const modLog = {};        // module -> recent lines
 
@@ -165,13 +193,75 @@ async function loadProjects(prefer) {
   return projects;
 }
 
+function fmtDur(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function renderHud() {
+  if (!evalData && !board) return;
+  const s = (evalData && evalData.summary) || {};
+  const b = (evalData && evalData.board) || {};
+  const run = (evalData && evalData.running) || null;
+  runningStartedMs = run && run.started_at ? Date.parse(run.started_at) : null;
+  const totalGraph = b.total_graph_modules || (board ? board.modules.length : 0);
+  const doneCnt = b.done_on_board || (board ? board.modules.filter(m => m.column === "done").length : 0);
+  const bc = s.brief_compression || {};
+
+  $("hud").innerHTML = `
+    <div class="kpi ${run ? "live" : ""}">
+      <span class="lbl">Trạng thái trực tiếp</span>
+      <span class="val" style="color:${run ? "var(--run)" : "var(--ok)"}">${run ? `● Đang chạy` : "● Sẵn sàng"}</span>
+      <span class="sub" id="liveRunMeta">${run ? `${esc(run.module)} · ${fmtDur(run.elapsed_s)}` : `${esc((evalData && evalData.defaults && evalData.defaults.primary) || "agy (gemini-4-hydrogen-xhigh)")}`}</span>
+    </div>
+    <div class="kpi">
+      <span class="lbl">Đã chuyển đổi (Merged)</span>
+      <span class="val">${doneCnt} <span class="muted" style="font-size:13px">/ ${totalGraph} module</span></span>
+      <span class="sub">Phiên chạy: ${s.merged || 0}/${s.total_sessions || 0} (${s.merge_rate_pct || 0}%) · Tự sửa: ${s.self_healed || 0}</span>
+    </div>
+    <div class="kpi">
+      <span class="lbl">Pass ngay Attempt 1</span>
+      <span class="val" style="color:var(--ok)">${s.attempt_1_pass_rate_pct || 0}%</span>
+      <span class="sub">${s.attempt_1_pass || 0}/${s.total_sessions || 0} module · Nâng bậc retry: ${s.retry_escalations || 0}</span>
+    </div>
+    <div class="kpi">
+      <span class="lbl">Golden Acceptance</span>
+      <span class="val" style="color:${(s.acceptance_failed || 0) ? "var(--bad)" : "var(--ok)"}">${s.acceptance_passed || 0} PASS</span>
+      <span class="sub">Fail: ${s.acceptance_failed || 0} · Ghép test gốc: ${s.legacy_tests_paired_modules || 0} mod</span>
+    </div>
+    <div class="kpi">
+      <span class="lbl">Bounded Context & Brief</span>
+      <span class="val">${b.cycle_groups || 0} SCC <span class="muted" style="font-size:12px">(${b.cyclic_modules || 0} mod)</span></span>
+      <span class="sub">Contracts: ${s.contracts_active || 0} · Nén JSON: ${bc.saved_pct ? `${bc.saved_pct}%` : "—"}</span>
+    </div>`;
+
+  const models = Object.entries((evalData && evalData.by_model) || {});
+  const gates = Object.entries((evalData && evalData.gate_blocks_by_rule) || {}).slice(0, 4);
+  $("hudModels").innerHTML =
+    `<span class="muted"><b>So sánh Model:</b></span>` +
+    (models.length
+      ? models.map(([name, st]) => `<span class="pill ok"><b>${esc(name)}</b> · merge ${st.merged}/${st.modules} · att-1 ${st.attempt_1_pass_rate_pct}% · ${st.acceptance_passed} acc</span>`).join("")
+      : `<span class="muted">chưa có phiên chạy</span>`) +
+    (gates.length
+      ? `<span class="muted" style="margin-left:8px"><b>Gate đã chặn:</b></span>` +
+        gates.map(([r, c]) => `<span class="pill warn">${esc(r)}: ${c}</span>`).join("")
+      : "");
+}
+
 async function refresh() {
   const project = $("project").value;
   if (!project || busy) return;
   try {
-    board = await api(`/api/board?project=${encodeURIComponent(project)}`);
+    const [bData, eData] = await Promise.all([
+      api(`/api/board?project=${encodeURIComponent(project)}`),
+      api(`/api/eval?project=${encodeURIComponent(project)}`).catch(() => null),
+    ]);
+    board = bData;
+    evalData = eData;
+    renderHud();
     render();
-    $("status").textContent = (board.pipeline_running ? "● Pipeline đang chạy · " : "") + "cập nhật " + new Date().toLocaleTimeString();
+    $("status").textContent = (board.pipeline_running ? "● Đang chạy · " : "") + "cập nhật " + new Date().toLocaleTimeString();
+    if (sseProject !== project) connectStream(project);
   } catch (e) { $("status").textContent = "Lỗi: " + e.message; }
 }
 
@@ -181,12 +271,27 @@ function progress(card) {
   return `<div class="bar" aria-hidden="true">${part("done","var(--ok)")}${part("failed","var(--bad)")}${part("manual","var(--manual)")}</div>`;
 }
 
+function matchesFilter(c) {
+  if (searchTerm && !c.module.toLowerCase().includes(searchTerm)) return false;
+  if (modFilter === "active") return c.column !== "backlog" || c.module === selected;
+  if (modFilter === "dag_clean") return !(c.cycle_peers && c.cycle_peers.length);
+  if (modFilter === "cyclic") return Boolean(c.cycle_peers && c.cycle_peers.length);
+  if (modFilter === "open_q") return Boolean((c.open_questions || []).length);
+  return true;
+}
+
 function render() {
   $("runAll").disabled = board.pipeline_running;
+  let shown = 0;
+  const filteredAll = board.modules.filter(matchesFilter);
+  const visible = (modFilter === "active" && filteredAll.length === 0) ? board.modules : filteredAll;
+  shown = visible.length;
+  $("filterCount").textContent = `Hiển thị ${shown}/${board.modules.length} module`;
   $("board").innerHTML = board.columns.map(col => {
-    const cards = board.modules.filter(m => m.column === col.key);
+    const cards = visible.filter(m => m.column === col.key);
+    const totalInCol = board.modules.filter(m => m.column === col.key).length;
     return `<section class="col" aria-label="${esc(col.label)}">
-      <h2><span class="dot" style="background:${COLORS[col.key]}"></span>${esc(col.label)} <span class="n">${cards.length}</span></h2>
+      <h2><span class="dot" style="background:${COLORS[col.key]}"></span>${esc(col.label)} <span class="n">${cards.length}${cards.length !== totalInCol ? `/${totalInCol}` : ""}</span></h2>
       <div class="cards">${cards.map(c => `
         <button class="card ${c.module === selected ? "sel" : ""} ${c.column === "running" ? "running" : ""}" data-m="${esc(c.module)}" aria-label="Module ${esc(c.module)}">
           <div class="top"><span>${esc(c.stack || "—")}</span><span>${c.files} file</span></div>
@@ -338,22 +443,36 @@ function addLog(text, module) {
   if (atBottom) box.scrollTop = box.scrollHeight;
   if (module) { (modLog[module] = modLog[module] || []).push({t, text}); if (modLog[module].length > 200) modLog[module].shift(); }
 }
-function connectStream() {
-  const es = new EventSource("/api/pipeline/stream");
-  es.onopen = () => $("liveDot").classList.add("on");
-  es.onerror = () => $("liveDot").classList.remove("on");
+function connectStream(project) {
+  if (sseSource) { try { sseSource.close(); } catch (_) {} sseSource = null; }
+  sseProject = project || "";
+  const url = project ? `/api/pipeline/stream?project=${encodeURIComponent(project)}` : "/api/pipeline/stream";
+  const es = new EventSource(url);
+  sseSource = es;
+  es.onopen = () => {
+    $("liveDot").classList.add("on");
+    $("hdrDot").classList.add("on");
+    $("sseLabel").textContent = "LIVE SSE";
+  };
+  es.onerror = () => {
+    $("liveDot").classList.remove("on");
+    $("hdrDot").classList.remove("on");
+    $("sseLabel").textContent = "Mất kết nối…";
+  };
+  es.addEventListener("board_update", () => { refresh(); });
   es.addEventListener("pipeline_event", (ev) => {
     let e; try { e = JSON.parse(ev.data); } catch (_) { return; }
     const data = e.data || {};
     if (e.channel === "cli_reasoning" && data.module) {
       liveByModule[data.module] = data.line;
       addLog(data.line, data.module);
-    } else if (["stage", "system", "speckit", "pytest"].includes(e.channel)) {
-      addLog(e.text);
+    } else if (["stage", "system", "speckit", "pytest", "cli_block"].includes(e.channel)) {
+      addLog(e.text, data.module);
       if (e.channel === "stage") {
         $("stageText").textContent = e.text;
         if (typeof data.percent === "number") $("progress").firstElementChild.style.width = data.percent + "%";
       }
+      if (!data.replayed && (e.channel === "cli_block" || e.channel === "stage")) refresh();
     }
   });
 }
@@ -457,9 +576,24 @@ document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   if ($("modal").classList.contains("open")) closeModal(); else if (selected) closeDrawer();
 });
-loadProjects().then(refresh);
-connectStream();
-setInterval(refresh, 5000);
+document.querySelectorAll(".ftab").forEach(btn => {
+  btn.classList.toggle("active", btn.dataset.filter === modFilter);
+  btn.onclick = () => {
+    modFilter = btn.dataset.filter;
+    storage("board.filter", modFilter);
+    document.querySelectorAll(".ftab").forEach(b => b.classList.toggle("active", b === btn));
+    if (board) render();
+  };
+});
+$("searchMod").oninput = (e) => { searchTerm = e.target.value.trim().toLowerCase(); if (board) render(); };
+loadProjects("chatwoot").then(refresh);
+setInterval(refresh, 3000);
+setInterval(() => {
+  if (runningStartedMs && $("liveRunMeta") && evalData && evalData.running) {
+    const sec = Math.max(0, Math.floor((Date.now() - runningStartedMs) / 1000));
+    $("liveRunMeta").textContent = `${evalData.running.module} · ${fmtDur(sec)}`;
+  }
+}, 1000);
 </script>
 </body>
 </html>

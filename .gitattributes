@@ -1,0 +1,6 @@
+# Biome is configured with lineEnding "lf" and the Docker image is Linux: keep LF everywhere,
+# also on Windows checkouts (core.autocrlf=true would otherwise turn files into CRLF).
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary

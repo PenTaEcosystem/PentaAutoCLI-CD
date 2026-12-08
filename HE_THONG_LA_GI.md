@@ -195,3 +195,21 @@ Ghi chú Windows: pytest cần `--basetemp` nằm **trong** project (thư mục 
   2. Loại trừ PEP 257 docstrings trong `validate_sql.py` để văn bản mô tả như `"Select the applicable..."` không kích hoạt false-positive `sqlglot/invalid-sql`.
   3. Bỏ cắt cụt `prompt[:24000]` trong `rule_extractor.py` (ghi prompt >20K ra file tạm trong `cwd`), đọc JSON wrapper `response` của `agy --output-format json`, thêm retry khi CLI lỗi tạm thời và lưu checkpoint từng chunk (`.extract_ckpt_<mod>.json`).
   4. Chuẩn hóa thống kê Stage 4/5 (`tests_passed = 0` khi Gate 2 chưa từng `PASS` trên nhánh `main`).
+
+---
+
+## 11. Kiểm toán toàn hệ thống & Chạy thử chuyển đổi Chatwoot → TypeScript (2026-11-22)
+
+Xem báo cáo chi tiết tại `CHATWOOT_AUDIT_AND_MIGRATION_REPORT.md`. Tóm tắt các sửa lỗi và kết quả thực chứng:
+
+- **Sửa lỗi Stage 1 trên repo đa ngôn ngữ (Rails + Vue/JS/TS):**
+  - Khoanh vùng `reference_edges()` và `graph_builder.py` theo `lang_family()` + lọc `_GENERIC_STEMS`: giảm **1.209 → 0** cạnh phụ thuộc giả xuyên ngôn ngữ trên `repos/chatwoot`, tách cụm vòng 145 module thành 2 SCC thuần runtime (`62` JS/Vue + `68` Ruby) và giải phóng **57 module DAG-sạch**.
+  - Bổ sung `_parse_rails_schema()` trong `graph_builder.py`: nhận diện **112 bảng PostgreSQL thực** từ `db/schema.rb` (trước đó là `0`).
+  - Lọc file phi-nghiệp-vụ (`specs/`, `*.story.*`, `vitest/vite/tailwind`, `rubocop`, `docker`, `.github`, `.circleci`, `docs`, `swagger`), sửa quét `<script>` trong `.vue`, hỗ trợ `.mjs/.cjs/.mts`, sửa lặp tiền tố tên module.
+- **Sửa lỗi Gate, Self-Healing & Multi-CLI:**
+  - Cài local `typescript@^5.9.3`, `@types/node`, `markdown-it@^14.3.3`, `markdown-it-link-attributes@^4.0.1` + `@types/*`; nâng cấp Gate 2 TypeScript chạy cả `tsc --noEmit` và `node --experimental-strip-types --test`; đưa `SKIPPED_TOOL_MISSING` vào `_build_diagnostics_prompt()` khi `strict_tools=True`.
+  - Bật `auto_fix=True` (Biome) trong `module_builder.py`, cô lập `{module}/tsconfig.json` & `{module}/package.json` theo từng module, thêm `--strict-mcp-config --tools Read,Write,Edit,Glob,Grep` cho `claude` CLI (khắc phục lỗi treo >6 phút và rò rỉ MCP), mở rộng Stage 5 integration kiểm tra toàn bộ module đã merge trên `main`.
+  - Ghi spec atomic (`fsync` + `os.replace`) và tự cách ly file hỏng `\x00` sang `*.corrupt` trong `spec_store.py`; nạp `contracts.json` trong `board.py`/`cli.py inspect`; mặc định tái sử dụng module `MERGED` (cờ `--force-rebuild`).
+- **Kết quả chạy thử `repos/chatwoot` → `specs/chatwoot/output/chatwoot_ts/` (`engineer-antigravity` đọc, trả lời 41/41 câu hỏi và ký duyệt 5/5 module):**
+  - **5/5 module `MERGED` vào `main` (`f02ed64`):** `app_javascript_shared_validator` (28/28), `app_javascript_shared_cache` (5/5), `app_javascript_shared_mitt` (3/3), `app_javascript_dashboard_snackbar` (4/4 — tự sửa lỗi import liên module ở Attempt 2/4), `app_javascript_shared_markdown` (15/15 — dùng `markdown-it` thực, tự sửa lỗi kiểu TS ở Attempt 2/4).
+  - **Kiểm chứng tổng hợp:** Pre-CI Gate 0–2 `PASS` (36 file), **202/202 unit tests PASS** (`node --test`), **55/55 acceptance cases PASS** ở Stage 5 Integration trên `main`, `ruff check` 0 lỗi, và **72/72 pytest PASS** trên toàn bộ `engine/tests`.

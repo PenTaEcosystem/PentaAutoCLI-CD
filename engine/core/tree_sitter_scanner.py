@@ -42,7 +42,18 @@ _VB_CLS = r"^\s*(?:(?:Public|Private|Friend)\s+)?(?:Class|Module)\s+(\w+)"
 _COBOL_FN = r"^.{6} {1,4}([A-Z0-9][A-Z0-9-]*)(?:\s+SECTION)?\.\s*$"  # paragraph/section names in area A
 _PAS_FN = r"^\s*(?:class\s+)?(?:procedure|function|constructor|destructor)\s+([\w.]+)"
 _PLSQL_FN = r"\b(?:PROCEDURE|FUNCTION)\s+([\w.$#]+)"
+_RUBY_FN = r"^\s*def\s+(?:self\.)?(\w+[?!=]?)"
+# Vue SFC script (options or composition API): `name() {`, `function name(`, `const name = (...) =>`.
+_VUE_FN = r"^\s*(?:export\s+)?(?:(?:async\s+)?(?:function\s+)?|(?:const|let)\s+)(\w+)\s*(?:=\s*(?:async\s*)?)?\([^)]*\)\s*(?:=>|\{)"
+_GO_FN = r"^\s*func\s+(?:\([^)]*\)\s*)?(\w+)"
+_RUST_FN = r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(\w+)"
+_KOTLIN_FN = r"^\s*(?:(?:public|private|protected|internal|override|suspend|inline|open|abstract)\s+)*fun\s+(?:<[^>]*>\s*)?(?:[\w.]+\.)?(\w+)"
 LEGACY_LANGUAGES = {
+    ".rb": ("ruby", _RUBY_FN, r"^\s*(?:class|module)\s+([A-Z][\w:]*)"),
+    ".vue": ("vue", _VUE_FN, r"\bname:\s*['\"](\w+)['\"]"),
+    ".go": ("go", _GO_FN, r"^\s*type\s+(\w+)\s+(?:struct|interface)\b"),
+    ".rs": ("rust", _RUST_FN, r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait)\s+(\w+)"),
+    ".kt": ("kotlin", _KOTLIN_FN, r"\b(?:class|interface|object)\s+(\w+)"),
     ".java": ("java", _JAVA_FN, r"\b(?:class|interface|enum)\s+(\w+)"),
     ".jsp": ("jsp", _JAVA_FN, r"\b(?:class|interface)\s+(\w+)"),
     ".cs": ("csharp", _CS_FN, r"\b(?:class|interface|struct|enum)\s+(\w+)"),
@@ -65,7 +76,7 @@ _LEGACY_RE = {
     ext: (lang, re.compile(fn, re.IGNORECASE), re.compile(cls, re.IGNORECASE))
     for ext, (lang, fn, cls) in LEGACY_LANGUAGES.items()
 }
-SCANNED_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx", ".php", *LEGACY_LANGUAGES}
+SCANNED_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".php", *LEGACY_LANGUAGES}
 
 IGNORED_DIR_NAMES = {
     "node_modules", ".git", "android", "ios", "dist", "build", ".venv",
@@ -124,7 +135,24 @@ class TreeSitterScanner:
         functions: list[dict[str, Any]] = []
         embedded_sql: list[dict[str, Any]] = []
         seen = set()
-        for idx, line in enumerate(content_str.splitlines()):
+        lines = content_str.splitlines()
+        if language == "vue":
+            # Only inspect <script> blocks in Vue SFCs so <template>/<style> markup never yields fake functions.
+            in_script = False
+            filtered: list[str] = []
+            for ln in lines:
+                low = ln.lower()
+                if "<script" in low:
+                    in_script = True
+                    filtered.append("")
+                    continue
+                if "</script>" in low:
+                    in_script = False
+                    filtered.append("")
+                    continue
+                filtered.append(ln if in_script else "")
+            lines = filtered
+        for idx, line in enumerate(lines):
             line_strip = line.strip()
             imp = re.match(r"(?:import|using)\s+(?:static\s+)?([\w.]+)\s*;", line_strip)
             if imp:

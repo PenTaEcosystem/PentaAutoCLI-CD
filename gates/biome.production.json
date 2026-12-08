@@ -7,6 +7,7 @@
     "includes": [
       "**",
       "!**/node_modules",
+      "!**/package-lock.json",
       "!**/.git",
       "!**/dist",
       "!**/build",
@@ -20,7 +21,7 @@
     "indentStyle": "space",
     "indentWidth": 2,
     "lineWidth": 100,
-    "lineEnding": "auto"
+    "lineEnding": "lf"
   },
   "assist": {
     "actions": {

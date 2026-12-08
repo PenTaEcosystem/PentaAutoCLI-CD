@@ -18,6 +18,7 @@ except ImportError:
     from core.source_text import read_source
 
 MAX_SOURCE_CHARS = 60000
+MAX_LEGACY_TEST_CHARS = 20000
 MAX_ARGV_PROMPT_CHARS = 20000  # Keep inline CLI prompts safely below the ~32K Windows command limit.
 MAX_EXTRACT_ATTEMPTS = 2
 EXTRACT_TIMEOUT_S = 600
@@ -73,6 +74,68 @@ RULES_SCHEMA = {
 Extractor = tuple[str, Sequence[str], bool]
 
 
+def find_legacy_test_files(repo_dir: Path, files: Sequence[str]) -> list[str]:
+    """Locate matching legacy unit test files (e.g. specs/<stem>.spec.js, *_spec.rb, test_*.py)."""
+    found: set[str] = set()
+    for rel in files:
+        p = Path(rel.replace("\\", "/"))
+        parent = p.parent
+        stem = p.stem
+        suffix = p.suffix.lower()
+        candidates: list[Path] = []
+        if suffix in {".js", ".ts", ".jsx", ".tsx", ".vue", ".mjs", ".cjs", ".mts"}:
+            for ext in (".spec.js", ".spec.ts", ".test.js", ".test.ts", ".spec.tsx", ".test.tsx"):
+                candidates.extend([
+                    parent / "specs" / f"{stem}{ext}",
+                    parent / "__tests__" / f"{stem}{ext}",
+                    parent / f"{stem}{ext}",
+                    parent.parent / "specs" / f"{stem}{ext}",
+                ])
+        elif suffix == ".rb":
+            sub = p.as_posix().removeprefix("app/")
+            candidates.append(Path("spec") / Path(sub).with_name(f"{stem}_spec.rb"))
+        elif suffix == ".py":
+            candidates.extend([
+                parent / "tests" / f"test_{stem}.py",
+                parent / f"test_{stem}.py",
+                Path("tests") / f"test_{stem}.py",
+            ])
+        elif suffix == ".go":
+            candidates.append(parent / f"{stem}_test.go")
+        elif suffix == ".php":
+            candidates.extend([parent / f"{stem}Test.php", Path("tests") / f"{stem}Test.php"])
+        for cand in candidates:
+            full = repo_dir / cand
+            if full.is_file():
+                try:
+                    found.add(full.resolve().relative_to(repo_dir.resolve()).as_posix())
+                except ValueError:
+                    found.add(cand.as_posix())
+    return sorted(found)
+
+
+def _format_legacy_tests(repo_dir: Path, test_files: Sequence[str]) -> str:
+    """Pack discovered legacy test files up to MAX_LEGACY_TEST_CHARS as Golden Acceptance reference."""
+    if not test_files:
+        return ""
+    parts: list[str] = []
+    used = 0
+    for rel in test_files:
+        path = repo_dir / rel
+        if not path.is_file():
+            continue
+        body = read_source(path)
+        block = f"=== LEGACY TEST (reference only, do NOT cite in 'source'): {rel} ===\n{body}"
+        if used + len(block) > MAX_LEGACY_TEST_CHARS:
+            remaining = MAX_LEGACY_TEST_CHARS - used
+            if remaining > 500:
+                parts.append(block[:remaining] + "\n... [truncated]")
+            break
+        parts.append(block)
+        used += len(block)
+    return "\n\n".join(parts)
+
+
 def numbered_chunks(repo_dir: Path, files: Sequence[str]) -> list[str]:
     """Every line of every file, line-numbered, packed into chunks of at most MAX_SOURCE_CHARS.
 
@@ -125,8 +188,10 @@ def build_prompt(module: str, source: str) -> str:
         "- source: the exact file path and line numbers (from the numbered listing) where the rule lives.\n"
         "- examples: machine-checkable. entry = an interface name; input = keyword arguments using exactly "
         'its params (numbers as JSON numbers); expected = {"value": <plain return value>} or '
-        '{"error": "<exact legacy error message text>"}. Only give examples whose result you computed '
-        "from the code; omit the rest.\n"
+        '{"error": "<exact legacy error message text>"}. Aim to cover EVERY public function in interface '
+        "with at least one real example; when legacy test files are provided, extract their concrete "
+        "assertions and edge cases as Golden examples. Only give examples whose result is directly "
+        "verified by the code or legacy tests; omit the rest.\n"
         "- questions: ambiguities a human must decide (rounding order, missing defaults, dead branches).\n"
         "- Never invent rules that are not in the code.\n\n"
         f"{source}"
@@ -165,25 +230,29 @@ _SOURCE_RE = re.compile(r"^(?P<path>.+?):(?P<lines>\d+(?:-\d+)?(?:\s*,\s*\d+(?:-
 
 
 def verify_source(source: str, repo_dir: Path, files: Sequence[str]) -> bool:
-    """True only if the cited file belongs to the module and every cited line exists in it.
+    """True only if every cited file belongs to the module and every cited line exists in it.
 
-    Accepts `path:12`, `path:12-14` and `path:8,23` (several spots in one file).
+    Accepts `path:12`, `path:12-14`, `path:8,23` (several spots in one file), and `;`-separated multi-file spans.
     """
-    m = _SOURCE_RE.match((source or "").strip())
-    if not m:
+    segments = [seg.strip() for seg in (source or "").split(";") if seg.strip()]
+    if not segments:
         return False
-    cited = m.group("path").replace("\\", "/").lstrip("./")
-    match = next(
-        (f_posix for f in files if (f_posix := f.replace("\\", "/")).endswith(cited) or cited.endswith(f_posix)),
-        None,
-    )
-    if match is None:
-        return False
-    n_lines = len(read_source(repo_dir / match).splitlines())
-    for part in m.group("lines").split(","):
-        start, _, end = part.strip().partition("-")
-        if not 1 <= int(start) <= int(end or start) <= n_lines:
+    for seg in segments:
+        m = _SOURCE_RE.match(seg)
+        if not m:
             return False
+        cited = m.group("path").replace("\\", "/").lstrip("./")
+        match = next(
+            (f_posix for f in files if (f_posix := f.replace("\\", "/")).endswith(cited) or cited.endswith(f_posix)),
+            None,
+        )
+        if match is None:
+            return False
+        n_lines = len(read_source(repo_dir / match).splitlines())
+        for part in m.group("lines").split(","):
+            start, _, end = part.strip().partition("-")
+            if not 1 <= int(start) <= int(end or start) <= n_lines:
+                return False
     return True
 
 
@@ -260,8 +329,13 @@ async def extract_rules(
     chunks = numbered_chunks(repo_dir, files)
     if not chunks:
         return {"error": "no readable source files"}
+    legacy_tests = find_legacy_test_files(repo_dir, files)
+    legacy_test_block = _format_legacy_tests(repo_dir, legacy_tests)
     completed = _load_checkpoint(checkpoint_path, len(chunks))
-    merged: dict[str, Any] = {"interface": [], "rules": [], "questions": [], "extracted_by": [], "chunks": len(chunks)}
+    merged: dict[str, Any] = {
+        "interface": [], "rules": [], "questions": [], "extracted_by": [],
+        "chunks": len(chunks), "legacy_tests": legacy_tests,
+    }
     for n, source in enumerate(chunks, 1):
         key = str(n)
         found = completed.get(key)
@@ -272,6 +346,13 @@ async def extract_rules(
                 part += (
                     "Modules this one calls (already specified elsewhere: use their behaviour to compute examples, "
                     "do not extract their rules here):\n" + dependency_context + "\n\n"
+                )
+            if legacy_test_block:
+                part += (
+                    "Matching legacy unit tests (ground truth for edge cases and Golden Acceptance examples; "
+                    "do NOT cite these test paths in rule 'source' — cite only the module's source files):\n"
+                    + legacy_test_block
+                    + "\n\n"
                 )
             found = await _extract_chunk(module, part + source, repo_dir, files, extractors, cwd)
             if "error" in found:
